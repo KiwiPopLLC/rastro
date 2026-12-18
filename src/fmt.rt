@@ -1,0 +1,261 @@
+//! Line-oriented output for structured subscribers. Each call to the writer
+//! receives a complete line, including the trailing newline.
+use crate::{Field, Fields, Level, LevelFilter, Metadata, Span, Text, Value, Visit};
+use crate::subscriber::{Error, Notification, Parent};
+
+pub trait Writer {
+    fn write<const N: usize>(&mut self, bytes: &[u8; N], len: usize) -> Result<(), Error>;
+}
+
+#[derive(Drop)]
+pub struct Buffer<const N: usize> { bytes: [u8; N], len: usize }
+
+impl<const N: usize> Buffer<N> {
+    pub fn new() -> Buffer<N> { Buffer { bytes: [0u8; N], len: 0 } }
+    pub fn bytes(&self) -> &[u8; N] { &self.bytes }
+    pub fn len(&self) -> usize { self.len }
+    pub fn clear(&mut self) { self.len = 0; }
+}
+
+impl<const N: usize> Writer for Buffer<N> {
+    fn write<const M: usize>(&mut self, bytes: &[u8; M], len: usize) -> Result<(), Error> {
+        if len > M { return Err(Error::Rejected); }
+        if len > N - self.len { return Err(Error::Full); }
+        let mut i = 0usize;
+        while i < len {
+            self.bytes[self.len + i] = bytes[i];
+            i += 1;
+        }
+        self.len += len;
+        Ok(())
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct FmtSpan(u8);
+
+impl FmtSpan {
+    pub const NONE: FmtSpan = FmtSpan(0);
+    pub const NEW: FmtSpan = FmtSpan(1);
+    pub const ENTER: FmtSpan = FmtSpan(2);
+    pub const EXIT: FmtSpan = FmtSpan(4);
+    pub const CLOSE: FmtSpan = FmtSpan(8);
+    pub const ACTIVE: FmtSpan = FmtSpan(6);
+    pub const FULL: FmtSpan = FmtSpan(31);
+
+    pub fn or(&self, other: FmtSpan) -> FmtSpan { FmtSpan(self.0 | other.0) }
+
+    fn includes(&self, note: &Notification) -> bool {
+        let mask = match note {
+            Notification::NewSpan(..) => 1u8,
+            Notification::Enter(_) => 2,
+            Notification::Exit(_) => 4,
+            Notification::Close(_) => 8,
+            Notification::Event(_) => return true,
+            _ => 16,
+        };
+        (self.0 & mask) != 0
+    }
+}
+
+#[derive(Drop)]
+pub struct Subscriber<W> {
+    writer: W,
+    json: bool,
+    target: bool,
+    spans: FmtSpan,
+    level: LevelFilter,
+}
+
+impl<W: Writer> Subscriber<W> {
+    pub fn new(writer: W) -> Subscriber<W> {
+        Subscriber { writer, json: false, target: true, spans: FmtSpan::NONE, level: LevelFilter::TRACE }
+    }
+
+    pub fn json(mut self) -> Subscriber<W> { self.json = true; self }
+    pub fn compact(mut self) -> Subscriber<W> { self.json = false; self }
+    pub fn with_target(mut self, yes: bool) -> Subscriber<W> { self.target = yes; self }
+    pub fn with_max_level(mut self, level: LevelFilter) -> Subscriber<W> { self.level = level; self }
+    pub fn with_span_events(mut self, spans: FmtSpan) -> Subscriber<W> { self.spans = spans; self }
+    pub fn writer(&self) -> &W { &self.writer }
+    pub fn writer_mut(&mut self) -> &mut W { &mut self.writer }
+    pub fn into_writer(self) -> W { self.writer }
+}
+
+impl<W: Writer> crate::subscriber::Subscriber for Subscriber<W> {
+    fn enabled(&self, meta: &Metadata) -> bool { self.level.enabled(meta.level) }
+
+    fn record(&mut self, note: Notification) -> Result<(), Error> {
+        if !self.spans.includes(&note) { return Ok(()); }
+        let mut line = Line {
+            storage: Buffer::<8192>::new(), full: false, json: self.json, first: true,
+        };
+        match &note {
+            Notification::NewSpan(span, meta, fields) => {
+                line.begin(b"new");
+                line.metadata(meta, self.target);
+                line.span(span);
+                line.fields(fields);
+            },
+            Notification::Record(span, fields) => {
+                line.begin(b"record");
+                line.span(span);
+                line.fields(fields);
+            },
+            Notification::FollowsFrom(span, prior) => {
+                line.begin(b"follows_from");
+                line.span(span);
+                line.number(b"source_trace_id", prior.trace_id);
+                line.number(b"source_span_id", prior.span_id);
+            },
+            Notification::Enter(span) => { line.begin(b"enter"); line.span(span); },
+            Notification::Exit(span) => { line.begin(b"exit"); line.span(span); },
+            Notification::Close(span) => { line.begin(b"close"); line.span(span); },
+            Notification::Event(event) => {
+                line.begin(b"event");
+                line.metadata(&event.metadata, self.target);
+                if let Parent::Span(span) = &event.parent { line.span(span); }
+                line.fields(&event.fields);
+            },
+        }
+        if self.json { line.byte(b'}'); }
+        line.byte(b'\n');
+        if line.full { return Err(Error::Full); }
+        self.writer.write(line.storage.bytes(), line.storage.len())
+    }
+}
+
+// Six fields with 48-byte names and values plus metadata fit even when
+// every input byte is escaped to six ASCII bytes.
+#[derive(Drop)]
+struct Line { storage: Buffer<8192>, full: bool, json: bool, first: bool }
+
+// Return the width of one well-formed non-ASCII scalar, or zero at an
+// invalid byte. Reject overlong sequences, surrogates and values above U+10FFFF.
+fn utf8_width(text: &Text, i: usize) -> usize {
+    if i >= text.len() { return 0; }
+    let bytes = text.bytes();
+    let first = bytes[i];
+    if first < 194 || first > 244 { return 0; }
+    let width = if first < 224 { 2usize } else if first < 240 { 3 } else { 4 };
+    if width > text.len() - i { return 0; }
+    let second = bytes[i + 1];
+    if (first == 224 && second < 160) || (first == 237 && second > 159)
+        || (first == 240 && second < 144) || (first == 244 && second > 143) {
+        return 0;
+    }
+    let mut j = 1usize;
+    while j < width {
+        if bytes[i + j] < 128 || bytes[i + j] > 191 { return 0; }
+        j += 1;
+    }
+    width
+}
+
+impl Line {
+    fn byte(&mut self, ch: u8) {
+        if self.storage.len >= 8192 { self.full = true; return; }
+        self.storage.bytes[self.storage.len] = ch;
+        self.storage.len += 1;
+    }
+
+    fn raw<const N: usize>(&mut self, bytes: &[u8; N]) {
+        if let Err(_) = self.storage.write(bytes, N) { self.full = true; }
+    }
+
+    fn unsigned(&mut self, value: u64) {
+        if value >= 10 { self.unsigned(value / 10); }
+        self.byte(b'0' + (value % 10) as u8);
+    }
+
+    fn signed(&mut self, value: isize) {
+        if value < 0 {
+            self.byte(b'-');
+            self.unsigned((-(value + 1)) as u64 + 1);
+        } else { self.unsigned(value as u64); }
+    }
+
+    fn quoted(&mut self, value: &Text) {
+        self.byte(b'"');
+        let mut i = 0usize;
+        while i < value.len() {
+            let b = value.bytes()[i];
+            if b == b'"' || b == b'\\' {
+                self.byte(b'\\');
+                self.byte(b);
+            } else if b < 32 || b > 126 {
+                let width = utf8_width(value, i);
+                if width > 0 {
+                    let end = i + width;
+                    while i < end { self.byte(value.bytes()[i]); i += 1; }
+                    continue;
+                }
+                self.raw(b"\\u00");
+                self.byte(b"0123456789abcdef"[(b / 16) as usize]);
+                self.byte(b"0123456789abcdef"[(b % 16) as usize]);
+            } else { self.byte(b); }
+            i += 1;
+        }
+        self.byte(b'"');
+    }
+
+    fn begin<const N: usize>(&mut self, kind: &[u8; N]) {
+        if self.json { self.raw(b"{\"kind\":\""); }
+        self.raw(kind);
+        if self.json { self.byte(b'"'); }
+    }
+
+    fn key<const N: usize>(&mut self, name: &[u8; N]) {
+        if self.json { self.raw(b",\""); } else { self.byte(b' '); }
+        self.raw(name);
+        if self.json { self.raw(b"\":"); } else { self.byte(b'='); }
+    }
+
+    fn number<const N: usize>(&mut self, key: &[u8; N], value: u64) {
+        self.key(key);
+        self.unsigned(value);
+    }
+
+    fn span(&mut self, span: &Span) {
+        self.number(b"trace_id", span.trace_id);
+        self.number(b"span_id", span.span_id);
+        self.number(b"parent_id", span.parent_id);
+    }
+
+    fn metadata(&mut self, meta: &Metadata, target: bool) {
+        self.key(b"level");
+        if self.json { self.byte(b'"'); }
+        if meta.level.equals(Level::ERROR) { self.raw(b"ERROR"); }
+        else if meta.level.equals(Level::WARN) { self.raw(b"WARN"); }
+        else if meta.level.equals(Level::INFO) { self.raw(b"INFO"); }
+        else if meta.level.equals(Level::DEBUG) { self.raw(b"DEBUG"); }
+        else { self.raw(b"TRACE"); }
+        if self.json { self.byte(b'"'); }
+        if target { self.key(b"target"); self.quoted(&meta.target); }
+        self.key(b"name");
+        self.quoted(&meta.name);
+    }
+
+    fn fields(&mut self, fields: &Fields) {
+        if self.json { self.raw(b",\"fields\":{"); }
+        fields.visit(self);
+        if self.json { self.byte(b'}'); }
+    }
+}
+
+impl Visit for Line {
+    fn record(&mut self, field: &Field) {
+        if self.json {
+            if !self.first { self.byte(b','); }
+        } else { self.byte(b' '); }
+        self.first = false;
+        self.quoted(&field.name);
+        if self.json { self.byte(b':'); } else { self.byte(b'='); }
+        match &field.value {
+            Value::Bool(v) => if *v { self.raw(b"true"); } else { self.raw(b"false"); },
+            Value::U64(v) => self.unsigned(*v),
+            Value::Signed(v) => self.signed(*v),
+            Value::Text(t) => self.quoted(t),
+        }
+    }
+}

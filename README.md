@@ -72,6 +72,47 @@ filters, nesting, mismatched exits, full sinks, cancellation and repeated
 polls. This API uses explicit dispatch and owned snapshots. It lacks global
 defaults, dynamic callsite registration, attribute macros and log exporters.
 
+## Span guards and formatted output
+
+`span.entered(&mut dispatch)` returns an `Entered` guard after registering
+an entry for an existing span. Emit with `rastro::info!(guard, ...)` or
+`guard.event(...)`, update fields with `guard.record(fields)` and borrow
+a nested guard with `guard.entered(child)`. Dropping a guard restores the
+previous parent. Use `guard.exit()` when a sink failure must be reported.
+Keep guards within synchronous scopes. Use `Instrument` across suspension.
+
+```rust
+use rastro::{Dispatch, Fields, Value};
+use rastro::fmt::{Buffer, FmtSpan, Subscriber};
+
+fn main() -> u8 {
+    let sink = Subscriber::new(Buffer::<256>::new()).json()
+        .with_span_events(FmtSpan::FULL);
+    let mut dispatch = Dispatch::new(sink);
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"status", Value::U64(200)) { return 1; }
+    if let Err(_) = rastro::info!(dispatch, b"api", b"request", fields) { return 2; }
+    let line = dispatch.into_inner().into_writer();
+    if line.len() == 0 { return 3; }
+    0
+}
+```
+
+`fmt::Subscriber` writes compact key-value lines by default. Select
+`.json()` for newline-delimited JSON, `.with_target(false)` to hide the
+target and `.with_max_level(...)` for level filtering. Only events are
+written by default. `FmtSpan::ACTIVE` also includes entry and exit.
+`FmtSpan::FULL` includes all lifecycle notifications. Combine individual
+masks with `.or(...)`.
+
+The formatter builds each line in an 8192-byte scratch buffer and submits
+it once to `fmt::Writer::write`. Implement that trait to supply another
+destination. `Buffer<N>` rejects a line that cannot fit without changing
+the existing output. Read the first `len()` bytes from `bytes()`. Text
+preserves UTF-8 and escapes controls and malformed bytes as `\u00xx`.
+[Output tests](tests/output.rt) check exact bytes, nested scope restoration,
+filtering, invalid lengths and full writers.
+
 ## Reproduce the checks
 
 Use Linux, Rustup, Git, Bash, GNU utilities, Python 3 and a C toolchain.
