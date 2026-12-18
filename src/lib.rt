@@ -1,0 +1,84 @@
+//! Structured tracing with explicit span ownership and no ambient task state.
+
+#[derive(Copy, Drop)]
+pub struct Span {
+    pub trace_id: u64,
+    pub span_id: u64,
+    pub parent_id: u64,
+}
+
+#[derive(Copy, Drop)]
+pub struct Event {
+    pub span: Span,
+    pub code: u32,
+    pub value: u64,
+}
+
+/// A subscriber owns each event it receives, including the span snapshot.
+pub trait Subscriber {
+    type Error;
+    fn record(&mut self, event: Event) -> Result<(), Self::Error>;
+}
+
+impl Span {
+    /// Span 1 is the root of the request. Parent 0 marks a root.
+    pub fn request(trace_id: u64) -> Span {
+        Span { trace_id, span_id: 1, parent_id: 0 }
+    }
+
+    /// The caller assigns child IDs unique within this request.
+    pub fn child(&self, id: u64) -> Result<Span, Error> {
+        if id <= 1 || id == self.span_id { return Err(Error::InvalidId); }
+        Ok(Span { trace_id: self.trace_id, span_id: id, parent_id: self.span_id })
+    }
+
+    /// Numeric codes and values are application-defined structured fields.
+    pub fn emit<S: Subscriber>(&self, sink: &mut S, code: u32, value: u64) -> Result<(), S::Error> {
+        sink.record(Event { span: *self, code, value })
+    }
+}
+
+#[derive(Copy, Drop)]
+pub enum Error { InvalidId, Full, OutOfBounds }
+
+#[derive(Copy, Drop)]
+enum Slot { Vacant, Occupied(Event) }
+
+/// A bounded subscriber. No event is overwritten on overflow.
+#[derive(Drop)]
+pub struct Memory<const N: usize> {
+    entries: [Slot; N],
+    len: usize,
+}
+
+impl<const N: usize> Memory<N> {
+    pub fn new() -> Memory<N> {
+        Memory { entries: [Slot::Vacant; N], len: 0 }
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.len }
+    {
+        self.len
+    }
+
+    pub fn get(&self, index: usize) -> Result<&Event, Error> {
+        if index >= self.len || index >= N { return Err(Error::OutOfBounds); }
+        match &self.entries[index] {
+            Slot::Occupied(event) => Ok(event),
+            Slot::Vacant => Err(Error::OutOfBounds),
+        }
+    }
+}
+
+impl<const N: usize> Subscriber for Memory<N> {
+    type Error = Error;
+
+    fn record(&mut self, event: Event) -> Result<(), Error> {
+        if self.len >= N { return Err(Error::Full); }
+        self.entries[self.len] = Slot::Occupied(event);
+        self.len += 1;
+        Ok(())
+    }
+}
