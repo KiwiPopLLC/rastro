@@ -1,0 +1,58 @@
+use rastro::{Span, Error, Memory};
+use rokio::Runtime;
+use rokio::task::yield_now;
+
+fn mark(marker: u8) {
+    // The marker stays live for the single-byte synchronous stdout write.
+    unsafe { os::write(1, &raw const marker, 1); }
+}
+
+// The two tasks borrow distinct capture buffers. Emit their IDs to stdout
+// so the host can also check the order of execution across both buffers.
+async fn request(span: Span, sink: &mut Memory<3>, marker: u8) {
+    let child = match span.child(2) { Ok(c) => c, Err(_) => return };
+    if let Err(_) = span.emit(sink, 10, 0) { return; }
+    mark(marker);
+    yield_now().await;
+    if let Err(_) = child.emit(sink, 11, 42) { return; }
+    mark(marker);
+    yield_now().await;
+    if let Err(_) = span.emit(sink, 12, 200) { return; }
+    mark(marker);
+}
+
+fn check(sink: &Memory<3>, id: u64) -> bool {
+    if sink.len() != 3 { return false; }
+    let mut i = 0usize;
+    while i < 3 {
+        let e = match sink.get(i) { Ok(e) => e, Err(_) => return false };
+        if e.span.trace_id != id || e.code != 10 + i as u32 { return false; }
+        if i == 1 {
+            if e.span.span_id != 2 || e.span.parent_id != 1 || e.value != 42 { return false; }
+        } else {
+            if e.span.span_id != 1 || e.span.parent_id != 0 { return false; }
+            if e.value != (if i == 0 { 0 } else { 200 }) { return false; }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let mut first = Memory::<3>::new();
+    let mut second = Memory::<3>::new();
+    if let Ok(_) = first.get(0) { return 1; }
+    let tasks = Runtime::new()
+        .spawn(request(Span::request(7), &mut first, b'A'))
+        .spawn(request(Span::request(9), &mut second, b'B'));
+    if let Err(_) = tasks.run() { return 2; }
+    if !check(&first, 7) || !check(&second, 9) { return 3; }
+    let root = Span::request(11);
+    match root.emit(&mut first, 13, 0) { Err(Error::Full) => {}, _ => return 4 }
+    if !check(&first, 7) { return 5; }
+    match root.child(1) { Err(Error::InvalidId) => {}, _ => return 6 }
+    match first.get(3) { Err(Error::OutOfBounds) => {}, _ => return 7 }
+    let mut empty = Memory::<0>::new();
+    match root.emit(&mut empty, 13, 0) { Err(Error::Full) => {}, _ => return 8 }
+    0
+}
