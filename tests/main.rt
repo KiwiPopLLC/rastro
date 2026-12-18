@@ -1,3 +1,4 @@
+mod layers;
 mod output;
 mod structured;
 use rastro::{Span, Error, Memory};
@@ -41,6 +42,8 @@ fn check(sink: &Memory<3>, id: u64) -> bool {
 }
 
 fn main() -> u8 {
+    let result = layers::run();
+    if result != 0 { return result; }
     let mut first = Memory::<3>::new();
     let mut second = Memory::<3>::new();
     if let Ok(_) = first.get(0) { return 1; }

@@ -1,0 +1,44 @@
+//! Compose subscriber-wide filters and observers without a global dispatcher.
+use crate::subscriber::{Subscriber, Metadata, Error, Notification, LevelFilter};
+
+pub trait Layer {
+    fn enabled(&self, _metadata: &Metadata) -> bool { true }
+    fn on_notification(&mut self, _notification: &Notification) {}
+}
+
+impl Layer for LevelFilter {
+    fn enabled(&self, metadata: &Metadata) -> bool { LevelFilter::enabled(self, metadata.level) }
+}
+
+#[derive(Drop)]
+pub struct Layered<L, S> { layer: L, inner: S }
+
+pub trait SubscriberExt: Subscriber {
+    fn with<L: Layer>(self, layer: L) -> Layered<L, Self> {
+        Layered { layer, inner: self }
+    }
+}
+
+impl<S: Subscriber> SubscriberExt for S {}
+
+impl<L, S> Layered<L, S> {
+    pub fn inner(&self) -> &S { &self.inner }
+    pub fn inner_mut(&mut self) -> &mut S { &mut self.inner }
+    pub fn layer(&self) -> &L { &self.layer }
+    pub fn layer_mut(&mut self) -> &mut L { &mut self.layer }
+    pub fn into_inner(self) -> S { self.inner }
+}
+
+impl<L: Layer, S: Subscriber> Subscriber for Layered<L, S> {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        self.layer.enabled(metadata) && self.inner.enabled(metadata)
+    }
+
+    fn record(&mut self, notification: Notification) -> Result<(), Error> {
+        // Observe accepted notifications only. Filter changes do not suppress
+        // lifecycle records for previously registered spans.
+        if let Err(e) = self.inner.record(notification) { return Err(e); }
+        self.layer.on_notification(&notification);
+        Ok(())
+    }
+}

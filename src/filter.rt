@@ -62,3 +62,6 @@ impl<S: Subscriber> Subscriber for Targets<S> {
         self.inner.record(notification)
     }
 }
+
+mod env;
+pub use env::{EnvFilter, ParseError, ParseErrorKind};

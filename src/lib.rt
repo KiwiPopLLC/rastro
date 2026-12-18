@@ -96,3 +96,11 @@ pub mod filter;
 pub mod fmt;
 pub mod span;
 pub use span::Entered;
+
+pub mod layer;
+pub use filter::EnvFilter;
+
+pub mod prelude {
+    pub use crate::layer::SubscriberExt;
+    pub use crate::Instrument;
+}

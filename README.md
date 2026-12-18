@@ -5,7 +5,7 @@ A task carries an explicit span across suspension points. Emitting an event
 copies the current span into the event, so switching tasks cannot change
 earlier records. The library has no dependency on an async runtime.
 
-```rust
+```rattle
 use rastro::{Memory, Span};
 
 fn main() -> u8 {
@@ -72,6 +72,43 @@ filters, nesting, mismatched exits, full sinks, cancellation and repeated
 polls. This API uses explicit dispatch and owned snapshots. It lacks global
 defaults, dynamic callsite registration, attribute macros and log exporters.
 
+## Layers and filter directives
+
+```rattle
+use rastro::{Dispatch, EnvFilter, Fields, Registry};
+use rastro::prelude::SubscriberExt;
+
+fn main() -> u8 {
+    let filter = match EnvFilter::try_new(b"warn,api=debug,api::db=off") {
+        Ok(f) => f, Err(_) => return 1,
+    };
+    let mut dispatch = Dispatch::new(Registry::<8>::new().with(filter));
+    match rastro::debug!(dispatch, b"api::http", b"accept", Fields::new()) {
+        Ok(true) => 0, _ => 2,
+    }
+}
+```
+
+Pass the directive bytes explicitly. `EnvFilter::from_prefix` accepts a
+checked input length. No global state or environment lookup is required.
+Use a global level and comma-separated target prefixes with optional
+levels. Names are case-sensitive. Levels accept off through trace or 0
+through 5. The longest matching target wins. A repeated target replaces
+its earlier rule. A target alone enables trace. An empty input defaults to
+error, and a target-only list disables unmatched events.
+
+Use at most 16 target prefixes of up to 48 ASCII letters, digits, colons,
+dots, underscores or hyphens. Span and field selectors and regular
+expressions are unsupported. Invalid input returns a typed error and byte
+offset. `dispatch.subscriber_mut().layer_mut().reload(bytes)` replaces
+the entire filter on success and preserves it on failure.
+
+Implement `layer::Layer` for an additional filter or observer. Stack layers
+with `with`. Every layer must allow new spans and events before payload
+evaluation. After the subscriber accepts a notification, observers run
+from the innermost layer out. Reloading a filter preserves exit and close
+notifications for registered spans. See the [layer tests](tests/layers.rt).
+
 ## Span guards and formatted output
 
 `span.entered(&mut dispatch)` returns an `Entered` guard after registering
@@ -81,7 +118,7 @@ a nested guard with `guard.entered(child)`. Dropping a guard restores the
 previous parent. Use `guard.exit()` when a sink failure must be reported.
 Keep guards within synchronous scopes. Use `Instrument` across suspension.
 
-```rust
+```rattle
 use rastro::{Dispatch, Fields, Value};
 use rastro::fmt::{Buffer, FmtSpan, Subscriber};
 
