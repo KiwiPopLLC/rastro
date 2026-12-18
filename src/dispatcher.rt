@@ -1,0 +1,181 @@
+//! Defaults for a single-threaded program. A synchronous scope or an
+//! individual future poll can override the process-wide fallback.
+use core::{mem, UnsafeCell};
+use crate::{Dispatch, Metadata, Fields, Span};
+use crate::subscriber::{Subscriber, Error, Parent};
+
+enum Action {
+    Enabled(Metadata),
+    Event(Metadata, Fields),
+    New(Span, Metadata, Fields),
+    Enter(Span),
+    Exit(Span),
+    Record(Span, Fields),
+    Follows(Span, Span),
+    Close(Span),
+}
+
+#[derive(Copy, Drop)]
+enum Slot {
+    Empty,
+    Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent),
+}
+
+struct State { global: Slot, local: Slot, busy: bool }
+static STATE: UnsafeCell<State> = UnsafeCell::new(State {
+    global: Slot::Empty, local: Slot::Empty, busy: false,
+});
+
+fn handle<S: Subscriber>(ptr: *mut u8, action: Action) -> Result<bool, Error> {
+    // Only bind::<S> pairs this callback with a pointer. The owner is live
+    // for the whole call, and acquire prevents a second mutable reference.
+    let d = unsafe { &mut *(ptr as *mut Dispatch<S>) };
+    let result = match action {
+        Action::Enabled(m) => return Ok(d.enabled(&m)),
+        Action::Event(m, f) => return d.event(m, f),
+        Action::New(s, m, f) => return d.new_span(s, m, f),
+        Action::Enter(s) => d.enter(s),
+        Action::Exit(s) => d.exit(s),
+        Action::Record(s, f) => d.record(s, f),
+        Action::Follows(s, prior) => d.record_follows_from(s, prior),
+        Action::Close(s) => d.try_close(s),
+    };
+    match result { Ok(()) => Ok(true), Err(e) => Err(e) }
+}
+
+fn parent<S: Subscriber>(ptr: *mut u8) -> Parent {
+    // The same exclusive access rule applies to reading the span stack.
+    unsafe { (*(ptr as *mut Dispatch<S>)).current_span() }
+}
+
+fn bind<S: Subscriber>(ptr: *mut Dispatch<S>) -> Slot {
+    Slot::Bound(ptr as *mut u8, handle::<S>, parent::<S>)
+}
+
+// A nested trace from enabled(), record() or an observer is suppressed.
+// Never borrow the state across a call into a subscriber.
+fn acquire() -> Slot {
+    let state = unsafe { &mut *STATE.get() };
+    if state.busy { return Slot::Empty; }
+    let slot = match state.local { Slot::Empty => state.global, scoped => scoped };
+    if let Slot::Bound(_, _, _) = slot { state.busy = true; }
+    slot
+}
+
+fn send(action: Action) -> Result<bool, Error> {
+    match acquire() {
+        Slot::Empty => Ok(false),
+        Slot::Bound(ptr, call, _) => {
+            let result = call(ptr, action);
+            unsafe { (*STATE.get()).busy = false; }
+            result
+        }
+    }
+}
+
+pub fn current_span() -> Parent {
+    match acquire() {
+        Slot::Empty => Parent::Root,
+        Slot::Bound(ptr, _, read) => {
+            let span = read(ptr);
+            unsafe { (*STATE.get()).busy = false; }
+            span
+        }
+    }
+}
+
+pub fn enabled(metadata: &Metadata) -> bool {
+    match send(Action::Enabled(*metadata)) { Ok(true) => true, _ => false }
+}
+
+pub fn event(metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+    send(Action::Event(metadata, fields))
+}
+
+pub fn new_span(span: Span, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+    send(Action::New(span, metadata, fields))
+}
+
+pub fn enter(span: Span) -> Result<bool, Error> { send(Action::Enter(span)) }
+pub fn exit(span: Span) -> Result<bool, Error> { send(Action::Exit(span)) }
+pub fn record(span: Span, fields: Fields) -> Result<bool, Error> { send(Action::Record(span, fields)) }
+pub fn record_follows_from(span: Span, prior: Span) -> Result<bool, Error> {
+    send(Action::Follows(span, prior))
+}
+pub fn try_close(span: Span) -> Result<bool, Error> { send(Action::Close(span)) }
+
+#[derive(Copy, Drop)]
+pub enum SetGlobalDefaultError { AlreadySet, Storage }
+
+/// Install once. The process owns this dispatch until termination.
+pub fn set_global_default<S: Subscriber + Drop + 'static>(
+    dispatch: Dispatch<S>
+) -> Result<(), SetGlobalDefaultError> {
+    if let Slot::Bound(_, _, _) = unsafe { (*STATE.get()).global } {
+        return Err(SetGlobalDefaultError::AlreadySet);
+    }
+    let size = mem::size_of::<Dispatch<S>>();
+    if size > 18446744073709547520 || mem::align_of::<Dispatch<S>>() > 4096 {
+        return Err(SetGlobalDefaultError::Storage);
+    }
+    let bytes = ((size + 4095) / 4096) * 4096;
+    // No user callbacks between checking the slot and publishing it. Store
+    // exactly once into fresh page-aligned memory, then retain that mapping.
+    let ptr = unsafe { mem::map_pages(bytes) } as *mut Dispatch<S>;
+    if mem::addr(ptr) == 0 { return Err(SetGlobalDefaultError::Storage); }
+    unsafe {
+        mem::store(ptr, dispatch);
+        (*STATE.get()).global = bind(ptr);
+    }
+    Ok(())
+}
+
+// Safety: callers keep the dispatch exclusively borrowed at the same
+// address until the guard drops. Only synchronous, strictly nested scopes
+// are permitted. Never return the guard or hold one across a suspension.
+pub(crate) struct Scope { previous: Slot }
+
+pub(crate) unsafe fn scope<S: Subscriber>(dispatch: &mut Dispatch<S>) -> Scope {
+    let state = unsafe { &mut *STATE.get() };
+    let previous = state.local;
+    state.local = bind(&raw mut *dispatch);
+    Scope { previous }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        unsafe { (*STATE.get()).local = self.previous; }
+    }
+}
+
+pub fn with_default<S: Subscriber, R>(dispatch: &mut Dispatch<S>, f: fn() -> R) -> R {
+    // The callback cannot access this borrow. Restore before returning.
+    let guard = unsafe { scope(dispatch) };
+    f()
+}
+
+#[derive(Drop)]
+pub struct WithDispatch<'a, F, S> {
+    pin inner: F,
+    dispatch: &'a mut Dispatch<S>,
+}
+
+pub trait WithSubscriber {
+    fn with_subscriber<'a, S: Subscriber>(self, dispatch: &'a mut Dispatch<S>) -> WithDispatch<'a, Self, S>;
+}
+
+impl<F: Future> WithSubscriber for F {
+    fn with_subscriber<'a, S: Subscriber>(self, dispatch: &'a mut Dispatch<S>) -> WithDispatch<'a, F, S> {
+        WithDispatch { inner: self, dispatch }
+    }
+}
+
+impl<'a, F: Future + Drop, S: Subscriber> Future for WithDispatch<'a, F, S> {
+    type Output = F::Output;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // Poll only the disjoint pinned field before restoring the scope.
+        let guard = unsafe { scope(&mut *self.dispatch) };
+        self.inner.poll(cx)
+    }
+    fn finish(pin self) {}
+}

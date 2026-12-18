@@ -69,8 +69,56 @@ The span argument is a `Span` value. Registration and event emission return
 
 The [structured tests](tests/structured.rt) exercise lazy fields, target
 filters, nesting, mismatched exits, full sinks, cancellation and repeated
-polls. This API uses explicit dispatch and owned snapshots. It lacks global
-defaults, dynamic callsite registration, attribute macros and log exporters.
+polls. Dynamic callsite registration, attribute macros and log exporters
+remain open.
+
+## Default subscribers
+
+A helper can log without taking a dispatch argument. All event and span
+macros accept this shorter form. An explicit dispatch still takes priority.
+
+```rattle
+use rastro::{dispatcher, Dispatch, Fields, Registry};
+
+fn log_request() -> bool {
+    match rastro::info!(b"api", b"request", Fields::new()) {
+        Ok(true) => true, _ => false,
+    }
+}
+
+fn main() -> u8 {
+    let mut d = Dispatch::new(Registry::<2>::new());
+    if !dispatcher::with_default(&mut d, log_request) { return 1; }
+    if d.subscriber().len() != 1 { return 2; }
+    0
+}
+```
+
+- `dispatcher::with_default` borrows a dispatch for a synchronous function
+  pointer call. Nesting restores the previous default on return.
+  `subscriber::with_default` takes ownership of a subscriber for that call.
+- Import `rastro::WithSubscriber` and use
+  `future.with_subscriber(&mut dispatch)` to select a default during each
+  poll. The wrapper preserves the future's output. `Instrument` also selects
+  its dispatch while polling inside a span. Pending, completion and
+  cancellation between polls leave the surrounding default in place.
+  Spawned tasks need their own wrapper to select a task-specific default.
+- `dispatcher::current_span()` reads the active parent. Use `enter`,
+  `record`, `record_follows_from`, `exit` and `try_close` from the same
+  module to manage registered spans on the selected dispatch.
+- `subscriber::set_global_default` takes a static, owned subscriber.
+  `dispatcher::set_global_default` accepts an owned dispatch. Both share
+  one fallback slot. A second installation returns `AlreadySet`. The first
+  dispatch occupies a page-rounded mapping for the process lifetime.
+  Allocation failure returns `Storage`.
+- With no default, or when a subscriber itself tries to log recursively,
+  default operations return `Ok(false)`, the parent is root and the macros
+  skip field evaluation. Errors from a selected subscriber propagate.
+
+These defaults require a single-threaded process. The Stage 0 bootstrap
+has no thread-local storage. The [default tests](tests/defaults.rt)
+cover nested callbacks, filter and sink failures, recursion, interleaved
+futures, cancellation and one-time global installation.
 
 ## Layers and filter directives
 

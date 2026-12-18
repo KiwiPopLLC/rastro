@@ -1,3 +1,4 @@
+mod defaults;
 mod layers;
 mod output;
 mod structured;
@@ -61,5 +62,7 @@ fn main() -> u8 {
     match root.emit(&mut empty, 13, 0) { Err(Error::Full) => {}, _ => return 8 }
     let status = structured::run();
     if status != 0 { return status; }
-    output::run()
+    let status = output::run();
+    if status != 0 { return status; }
+    defaults::run()
 }

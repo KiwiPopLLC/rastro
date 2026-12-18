@@ -1,0 +1,145 @@
+use rastro::{Dispatch, Fields, LevelFilter, Notification, Registry, Span, Value};
+use rastro::subscriber::{self, Error, Parent, Subscriber};
+use rastro::dispatcher;
+use rastro::prelude::{Instrument, WithSubscriber};
+
+fn tick(count: &mut usize) -> Fields { *count += 1; Fields::new() }
+
+fn inner() -> u8 {
+    let mut count = 0usize;
+    match rastro::trace!(b"test", b"ignored", tick(&mut count)) {
+        Ok(false) => if count != 0 { return 151; }, _ => return 152,
+    }
+    match dispatcher::current_span() { Parent::Root => {}, _ => return 153 }
+    match rastro::warn!(b"test", b"inner", Fields::new()) {
+        Ok(true) => {}, _ => return 154,
+    }
+    match rastro::error!(b"test", b"full", Fields::new()) {
+        Err(Error::Full) => {}, _ => return 155,
+    }
+    0
+}
+
+fn outer() -> u8 {
+    let span = Span::request(33);
+    match rastro::info_span!(span, b"test", b"root", Fields::new()) {
+        Ok(true) => {}, _ => return 156,
+    }
+    if let Err(_) = dispatcher::enter(span) { return 157; }
+    let mut d = Dispatch::new(Registry::<1>::new()).with_max_level(LevelFilter::WARN);
+    let n = dispatcher::with_default(&mut d, inner);
+    if n != 0 { return n; }
+    if d.subscriber().len() != 1 { return 158; }
+    match dispatcher::current_span() {
+        Parent::Span(s) => if s.trace_id != 33 { return 159; }, _ => return 160,
+    }
+    let child = match span.child(7) { Ok(v) => v, Err(_) => return 161 };
+    if let Err(_) = rastro::debug_span!(child, b"a", b"job", Fields::new()) { return 162; }
+    if let Err(_) = dispatcher::record_follows_from(child, span) { return 163; }
+    if let Err(_) = dispatcher::record(child, Fields::new()) { return 164; }
+    if let Err(_) = dispatcher::try_close(child) { return 165; }
+    if let Err(_) = rastro::info!(b"a", b"finish", Fields::new()) { return 166; }
+    if let Err(_) = dispatcher::exit(span) { return 167; }
+    if let Err(_) = dispatcher::try_close(span) { return 168; }
+    0
+}
+
+#[derive(Drop)]
+struct Recursive {}
+impl Subscriber for Recursive {
+    fn record(&mut self, _n: Notification) -> Result<(), Error> {
+        match rastro::error!(b"test", b"nested", Fields::new()) {
+            Ok(false) => Ok(()), _ => Err(Error::Rejected),
+        }
+    }
+}
+
+fn emit() -> bool {
+    match rastro::info!(b"test", b"event", Fields::new()) { Ok(true) => true, _ => false }
+}
+
+async fn work(id: u64) {
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"id", Value::U64(id)) { return; }
+    if let Err(_) = rastro::info!(b"test", b"before", fields) { return; }
+    rokio::task::yield_now().await;
+    if let Err(_) = rastro::info!(b"test", b"after", fields) { return; }
+}
+
+fn check(d: &Dispatch<Registry<2>>, id: u64) -> bool {
+    let mut i = 0usize;
+    while i < 2 {
+        match d.subscriber().get(i) {
+            Ok(Notification::Event(event)) => {
+                match event.fields.get(b"id") {
+                    Ok(Value::U64(v)) => if *v != id { return false; },
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+fn interleave() -> u8 {
+    let mut a = Dispatch::new(Registry::<2>::new());
+    let mut b = Dispatch::new(Registry::<2>::new());
+    let tasks = rokio::Runtime::new()
+        .spawn(work(4).with_subscriber(&mut a))
+        .spawn(work(9).with_subscriber(&mut b));
+    if let Err(_) = tasks.run() { return 169; }
+    if !check(&a, 4) || !check(&b, 9) || emit() { return 170; }
+    let mut c = Dispatch::new(Registry::<2>::new());
+    {
+        let mut pending = work(6).with_subscriber(&mut c);
+        let mut wait = core::Wait::Runnable;
+        let mut cx = Context(&mut wait);
+        match pending.poll(&mut cx) { Poll::Pending => {}, _ => return 171 }
+        if emit() { return 172; }
+    }
+    if c.subscriber().len() != 1 || emit() { return 173; }
+    let mut d = Dispatch::new(Registry::<7>::new());
+    let span = Span::request(84);
+    if let Err(_) = rastro::info_span!(d, span, b"test", b"task", Fields::new()) { return 174; }
+    match rokio::block_on(work(7).instrument(span, &mut d)) {
+        Ok(Ok(())) => {}, _ => return 175,
+    }
+    let mut i = 2usize;
+    while i < 7 {
+        match d.subscriber().get(i) {
+            Ok(Notification::Event(event)) => match event.parent {
+                Parent::Span(s) => if s.trace_id != 84 { return 176; }, _ => return 177,
+            },
+            _ => return 178,
+        }
+        i += 3;
+    }
+    0
+}
+
+pub fn run() -> u8 {
+    if emit() { return 179; }
+    let mut d = Dispatch::new(Registry::<9>::new());
+    let n = dispatcher::with_default(&mut d, outer);
+    if n != 0 { return n; }
+    if d.subscriber().len() != 9 || emit() { return 180; }
+    match d.subscriber().get(6) {
+        Ok(Notification::Event(event)) => match event.parent {
+            Parent::Span(s) => if s.trace_id != 33 { return 181; }, _ => return 182,
+        },
+        _ => return 183,
+    }
+    if !subscriber::with_default(Recursive {}, emit) { return 184; }
+    let code = interleave();
+    if code != 0 { return code; }
+    if let Err(_) = subscriber::set_global_default(Registry::<2>::new()) { return 185; }
+    if !emit() { return 186; }
+    if subscriber::with_default(Registry::<0>::new(), emit) { return 187; }
+    match subscriber::set_global_default(Recursive {}) {
+        Err(subscriber::SetGlobalDefaultError::AlreadySet) => {}, _ => return 188,
+    }
+    if !emit() || emit() { return 189; }
+    0
+}

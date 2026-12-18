@@ -1,4 +1,4 @@
-//! Structured tracing with explicit span ownership and no ambient task state.
+//! Structured tracing with explicit span ownership and optional scoped defaults.
 
 #[derive(Copy, Drop)]
 pub struct Span {
@@ -85,6 +85,8 @@ impl<const N: usize> Subscriber for Memory<N> {
 
 pub mod field;
 pub mod subscriber;
+pub mod dispatcher;
+pub use dispatcher::{WithDispatch, WithSubscriber};
 pub mod instrument;
 mod macros;
 
@@ -102,5 +104,5 @@ pub use filter::EnvFilter;
 
 pub mod prelude {
     pub use crate::layer::SubscriberExt;
-    pub use crate::Instrument;
+    pub use crate::{Instrument, WithSubscriber};
 }
