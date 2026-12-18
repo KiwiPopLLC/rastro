@@ -113,23 +113,24 @@ preserves UTF-8 and escapes controls and malformed bytes as `\u00xx`.
 [Output tests](tests/output.rt) check exact bytes, nested scope restoration,
 filtering, invalid lengths and full writers.
 
-## Reproduce the checks
+## Build and test
 
-Use Linux, Rustup, Git, Bash, GNU utilities, Python 3 and a C toolchain.
-The integration build also needs a sibling [Rokio](https://github.com/KiwiPopLLC/rokio) checkout. On ARM Linux install x86-64 QEMU user mode.
-Use paths without whitespace. From this checkout, set up the sibling
-Rattle tree once, then run the checks.
+All executable source, including the tests, is Rattle. The [crates](crates)
+file lists crate roots and their dependencies in the format read by the
+[pinned Rattle Stage 0 compiler](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/reference/stage0).
+The integration tests use a sibling `rokio` checkout. The library itself is independent.
 
-```bash
-git clone https://github.com/anthropics/rattle.git ../rattle
-git -C ../rattle checkout --detach 3237c1496bb7566637d2bacf51c67d8c984d4e56
-rustup toolchain install nightly-2026-08-15 --profile minimal
-(cd ../rattle/antt && cargo +nightly-2026-08-15 build --locked --release -p antt \
-  --config profile.release.lto=false --config profile.release.codegen-units=16)
-python3 ../rokio/tools/build.py --rattle ../rattle --out build/app --crate rastro=src/lib.rt tests/main.rt
-if [[ $(uname -m) == x86_64 ]]; then build/app; else qemu-x86_64-static -cpu max build/app; fi
-```
+For these tests, use the [Rokio compiler setup](https://github.com/KiwiPopLLC/rokio#compiler-setup)
+to expose the socket syscalls in a separate Stage 0 checkout.
 
-The tests execute x86-64 Linux programs produced by Rattle Stage 0 with a
-minimal bootstrap core. Stage 0 uses `--unproved` and does not verify source
-contracts or borrows. Restrict this experiment to trusted local inputs.
+Build AnTT for that revision. Set `ANTT` to its absolute executable path
+and `X86_MODEL` to the checkout’s `x86-model` directory. Use paths without
+spaces and a fresh `WORK` directory for each build. Point `SKIPPED` and
+`UNCOMPILED` at an empty file so unsupported items fail the build.
+
+From the repository root, invoke the compiler as
+`stage0.sh --unproved crates ./test-app`. Check that the compiler reports
+`skipped`, `uncompiled` and `stubs` are empty. Run `./test-app` on x86-64
+Linux or `qemu-x86_64 -cpu max ./test-app` on ARM Linux. A zero exit
+status means the tests passed. Stage 0 does not verify source contracts
+or borrowing. Use trusted local fixtures only.
