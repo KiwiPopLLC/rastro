@@ -82,3 +82,13 @@ impl<const N: usize> Subscriber for Memory<N> {
         Ok(())
     }
 }
+
+pub mod field;
+pub mod subscriber;
+pub mod instrument;
+mod macros;
+
+pub use field::{Field, Fields, Text, Value, Visit};
+pub use subscriber::{Dispatch, Level, LevelFilter, Metadata, Notification, Registry};
+pub use instrument::{Instrument, Instrumented};
+pub mod filter;

@@ -1,0 +1,104 @@
+//! Owned values let a subscriber retain a record after the emitting task exits.
+use crate::subscriber::Error;
+
+#[derive(Copy, Drop)]
+pub struct Text {
+    bytes: [u8; 48],
+    len: usize,
+}
+
+impl Text {
+    pub fn new<const N: usize>(value: &[u8; N]) -> Result<Text, Error> {
+        if N > 48 { return Err(Error::TextTooLong); }
+        let mut text = Text { bytes: [0u8; 48], len: N };
+        let mut i = 0usize;
+        while i < N { text.bytes[i] = value[i]; i += 1; }
+        Ok(text)
+    }
+
+    pub fn bytes(&self) -> &[u8; 48] { &self.bytes }
+    pub fn len(&self) -> usize { self.len }
+
+    pub fn is<const N: usize>(&self, value: &[u8; N]) -> bool {
+        if self.len != N { return false; }
+        let mut i = 0usize;
+        while i < N {
+            if self.bytes[i] != value[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    pub fn equals(&self, other: &Text) -> bool {
+        if self.len != other.len { return false; }
+        let mut i = 0usize;
+        while i < self.len {
+            if self.bytes[i] != other.bytes[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+}
+
+#[derive(Copy, Drop)]
+pub enum Value { U64(u64), Signed(isize), Bool(bool), Text(Text) }
+
+#[derive(Copy, Drop)]
+pub struct Field { pub name: Text, pub value: Value }
+
+pub trait Visit {
+    fn record(&mut self, field: &Field);
+}
+
+#[derive(Copy, Drop)]
+enum Slot { Empty, Set(Field) }
+
+#[derive(Copy, Drop)]
+pub struct Fields { slots: [Slot; 6], len: usize }
+
+impl Fields {
+    pub fn new() -> Fields { Fields { slots: [Slot::Empty; 6], len: 0 } }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.len }
+    {
+        self.len
+    }
+
+    /// Replace in place to preserve first-insertion order, even when full.
+    pub fn record<const N: usize>(&mut self, key: &[u8; N], value: Value) -> Result<(), Error> {
+        if N == 0 { return Err(Error::EmptyName); }
+        let name = match Text::new(key) { Ok(n) => n, Err(e) => return Err(e) };
+        let mut i = 0usize;
+        while i < self.len {
+            if let Slot::Set(f) = &self.slots[i] {
+                if f.name.is(key) { break; }
+            }
+            i += 1;
+        }
+        if i >= 6 { return Err(Error::Full); }
+        self.slots[i] = Slot::Set(Field { name, value });
+        if i == self.len { self.len += 1; }
+        Ok(())
+    }
+
+    pub fn get<const N: usize>(&self, key: &[u8; N]) -> Result<&Value, Error> {
+        let mut i = 0usize;
+        while i < self.len {
+            if let Slot::Set(f) = &self.slots[i] {
+                if f.name.is(key) { return Ok(&f.value); }
+            }
+            i += 1;
+        }
+        Err(Error::Missing)
+    }
+
+    pub fn visit<V: Visit>(&self, visitor: &mut V) {
+        let mut i = 0usize;
+        while i < self.len {
+            if let Slot::Set(f) = &self.slots[i] { visitor.record(f); }
+            i += 1;
+        }
+    }
+}

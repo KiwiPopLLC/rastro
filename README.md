@@ -35,6 +35,43 @@ tasks across two yields each. It checks the root, child and restored root
 IDs, event payloads, out-of-range reads and full buffers. The expected
 stdout sequence is `ABABAB`, with exit status zero.
 
+## Structured subscribers
+
+Use `Dispatch::new(Registry::<16>::new()).with_max_level(LevelFilter::INFO)`
+for a bounded recorder. A call such as
+`rastro::info!(dispatch, b"api", b"request", fields)` records a named event.
+The five level macros, from `error!` through `trace!`, and their
+`error_span!` through `trace_span!` counterparts skip payload evaluation
+when disabled. The general forms take a level explicitly, as in
+`rastro::span!(dispatch, id, Level::INFO, b"api", b"request", fields)`.
+The span argument is a `Span` value. Registration and event emission return
+`Ok(true)` when recorded and `Ok(false)` when filtered.
+
+- Build `Fields::new()` and call `record(b"status", Value::U64(201))`.
+  A snapshot holds six named unsigned, signed, boolean or text values.
+  A repeated key updates its existing position. Use `get` or implement
+  `Visit` to walk fields. Targets, names and text each hold up to 48 bytes.
+- Register the root before its children. Use `enter`, `current_span` and
+  `exit` to select an event's parent. Record subsequent fields with
+  `record` and causal links with `record_follows_from`. Use `try_close`
+  after exiting and closing children. A dispatch tracks eight live spans
+  and eight nested entries. Filtered spans have no live ID.
+- `subscriber::Subscriber` receives structured `Notification` values.
+  Implement `enabled` as a pure filter. Wrap a sink in `filter::Targets`
+  for up to eight exact target overrides with a default level of `OFF`.
+  `Registry<N>` counts all notifications, including entries and exits.
+  The original `Subscriber` and `Memory<N>` still accept numeric events.
+- Import `Instrument` and call `future.instrument(span, &mut dispatch)`.
+  Each poll enters and exits a registered span. Dropping the future between
+  polls leaves no pending entry. The wrapper borrows the dispatch exclusively
+  and returns `Result<F::Output, subscriber::Error>`. A failed enter prevents
+  that poll. A failed exit restores the parent and discards the poll result.
+
+The [structured tests](tests/structured.rt) exercise lazy fields, target
+filters, nesting, mismatched exits, full sinks, cancellation and repeated
+polls. This API uses explicit dispatch and owned snapshots. It lacks global
+defaults, dynamic callsite registration, attribute macros and log exporters.
+
 ## Reproduce the checks
 
 Use Linux, Rustup, Git, Bash, GNU utilities, Python 3 and a C toolchain.

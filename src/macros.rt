@@ -1,0 +1,98 @@
+/// Construct the payload lazily, after the level and target filters.
+#[macro_export]
+macro_rules! event {
+    ($dispatch:expr, $level:expr, $target:expr, $name:expr, $fields:expr) => {{
+        let recorder = &mut $dispatch;
+        match $crate::Metadata::new($target, $name, $level) {
+            Err(e) => Err(e),
+            Ok(meta) => if recorder.enabled(&meta) {
+                recorder.event(meta, $fields)
+            } else { Ok(false) },
+        }
+    }};
+}
+
+#[macro_export]
+macro_rules! error {
+    ($dispatch:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!($dispatch, $crate::Level::ERROR, $target, $name, $fields)
+    };
+}
+
+#[macro_export]
+macro_rules! warn {
+    ($dispatch:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!($dispatch, $crate::Level::WARN, $target, $name, $fields)
+    };
+}
+
+#[macro_export]
+macro_rules! info {
+    ($dispatch:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!($dispatch, $crate::Level::INFO, $target, $name, $fields)
+    };
+}
+
+#[macro_export]
+macro_rules! debug {
+    ($dispatch:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!($dispatch, $crate::Level::DEBUG, $target, $name, $fields)
+    };
+}
+
+#[macro_export]
+macro_rules! trace {
+    ($dispatch:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!($dispatch, $crate::Level::TRACE, $target, $name, $fields)
+    };
+}
+
+/// Register an explicitly identified span. A filtered registration returns
+/// Ok(false) and does not reserve an identifier in the dispatch.
+#[macro_export]
+macro_rules! span {
+    ($dispatch:expr, $span:expr, $level:expr, $target:expr, $name:expr, $fields:expr) => {{
+        let recorder = &mut $dispatch;
+        match $crate::Metadata::new($target, $name, $level) {
+            Err(e) => Err(e),
+            Ok(meta) => if recorder.enabled(&meta) {
+                recorder.new_span($span, meta, $fields)
+            } else { Ok(false) },
+        }
+    }};
+}
+
+#[macro_export]
+macro_rules! error_span {
+    ($dispatch:expr, $span:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::span!($dispatch, $span, $crate::Level::ERROR, $target, $name, $fields)
+    };
+}
+
+#[macro_export]
+macro_rules! warn_span {
+    ($dispatch:expr, $span:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::span!($dispatch, $span, $crate::Level::WARN, $target, $name, $fields)
+    };
+}
+
+#[macro_export]
+macro_rules! info_span {
+    ($dispatch:expr, $span:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::span!($dispatch, $span, $crate::Level::INFO, $target, $name, $fields)
+    };
+}
+
+#[macro_export]
+macro_rules! debug_span {
+    ($dispatch:expr, $span:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::span!($dispatch, $span, $crate::Level::DEBUG, $target, $name, $fields)
+    };
+}
+
+#[macro_export]
+macro_rules! trace_span {
+    ($dispatch:expr, $span:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::span!($dispatch, $span, $crate::Level::TRACE, $target, $name, $fields)
+    };
+}

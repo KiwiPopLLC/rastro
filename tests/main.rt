@@ -1,3 +1,4 @@
+mod structured;
 use rastro::{Span, Error, Memory};
 use rokio::Runtime;
 use rokio::task::yield_now;
@@ -54,5 +55,5 @@ fn main() -> u8 {
     match first.get(3) { Err(Error::OutOfBounds) => {}, _ => return 7 }
     let mut empty = Memory::<0>::new();
     match root.emit(&mut empty, 13, 0) { Err(Error::Full) => {}, _ => return 8 }
-    0
+    structured::run()
 }
