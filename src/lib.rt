@@ -92,3 +92,7 @@ pub use field::{Field, Fields, Text, Value, Visit};
 pub use subscriber::{Dispatch, Level, LevelFilter, Metadata, Notification, Registry};
 pub use instrument::{Instrument, Instrumented};
 pub mod filter;
+
+pub mod fmt;
+pub mod span;
+pub use span::Entered;

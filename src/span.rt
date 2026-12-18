@@ -1,0 +1,49 @@
+//! Scoped synchronous entries. Use Instrument to trace a future across polls.
+use crate::{Dispatch, Fields, Metadata, Span};
+use crate::subscriber::{Error, Subscriber};
+
+pub struct Entered<'a, S: Subscriber> {
+    dispatch: &'a mut Dispatch<S>,
+    span: Span,
+    active: bool,
+}
+
+impl Span {
+    pub fn entered<'a, S: Subscriber>(&self, dispatch: &'a mut Dispatch<S>) -> Result<Entered<'a, S>, Error> {
+        if let Err(e) = dispatch.enter(*self) { return Err(e); }
+        Ok(Entered { dispatch, span: *self, active: true })
+    }
+}
+
+impl<'a, S: Subscriber> Entered<'a, S> {
+    pub fn id(&self) -> Span { self.span }
+
+    pub fn entered(&mut self, child: Span) -> Result<Entered<'_, S>, Error> {
+        child.entered(&mut *self.dispatch)
+    }
+
+    pub fn enabled(&self, metadata: &Metadata) -> bool { self.dispatch.enabled(metadata) }
+
+    pub fn event(&mut self, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        self.dispatch.event(metadata, fields)
+    }
+
+    pub fn record(&mut self, fields: Fields) -> Result<(), Error> {
+        self.dispatch.record(self.span, fields)
+    }
+
+    /// Use explicit exit if the subscriber's failure must be observed.
+    pub fn exit(mut self) -> Result<(), Error> {
+        self.active = false;
+        self.dispatch.exit(self.span)
+    }
+}
+
+impl<'a, S: Subscriber> Drop for Entered<'a, S> {
+    fn drop(&mut self) {
+        if self.active {
+            // A balanced exit restores the previous parent even if the sink is full.
+            if let Err(_) = self.dispatch.exit(self.span) {}
+        }
+    }
+}
