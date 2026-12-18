@@ -240,3 +240,18 @@ impl<S: Subscriber> Dispatch<S> {
         Ok(())
     }
 }
+
+pub use crate::dispatcher::SetGlobalDefaultError;
+
+/// Own a subscriber for a synchronous call. Use dispatcher::with_default
+/// to borrow a Dispatch and inspect its subscriber after the call.
+pub fn with_default<S: Subscriber + Drop, R>(subscriber: S, f: fn() -> R) -> R {
+    let mut d = Dispatch::new(subscriber);
+    crate::dispatcher::with_default(&mut d, f)
+}
+
+pub fn set_global_default<S: Subscriber + Drop + 'static>(
+    subscriber: S
+) -> Result<(), SetGlobalDefaultError> {
+    crate::dispatcher::set_global_default(Dispatch::new(subscriber))
+}
