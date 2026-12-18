@@ -1,0 +1,189 @@
+use rastro::{Span, Dispatch, Registry, Notification, Instrument, Level, LevelFilter,
+    Metadata, Fields, Value, Text, Visit, Field};
+use rastro::subscriber::{Error, Subscriber, Parent};
+
+#[derive(Drop)]
+struct Count { count: usize }
+
+impl Visit for Count {
+    fn record(&mut self, _field: &Field) { self.count += 1; }
+}
+
+impl Subscriber for Count {
+    fn enabled(&self, meta: &Metadata) -> bool { meta.target.is(b"api") }
+    fn record(&mut self, _n: Notification) -> Result<(), Error> {
+        self.count += 1;
+        Ok(())
+    }
+}
+
+fn payload(calls: &mut usize) -> Fields {
+    *calls += 1;
+    Fields::new()
+}
+
+fn filters() -> u8 {
+    let mut dispatch = Dispatch::new(Count { count: 0 }).with_max_level(LevelFilter::INFO);
+    let mut attempts = 0usize;
+    match rastro::info!(dispatch, b"api", b"request", payload(&mut attempts)) {
+        Ok(true) => {}, _ => return 10,
+    }
+    match rastro::warn!(dispatch, b"api", b"slow", Fields::new()) {
+        Ok(true) => {}, _ => return 11,
+    }
+    match rastro::error!(dispatch, b"db", b"failed", payload(&mut attempts)) {
+        Ok(false) => {}, _ => return 12,
+    }
+    match rastro::debug!(dispatch, b"api", b"retry", payload(&mut attempts)) {
+        Ok(false) => {}, _ => return 13,
+    }
+    match rastro::trace!(dispatch, b"api", b"bytes", payload(&mut attempts)) {
+        Ok(false) => {}, _ => return 14,
+    }
+    if attempts != 1 || dispatch.into_inner().count != 2 { return 15; }
+    if LevelFilter::OFF.enabled(Level::ERROR) { return 16; }
+    if !LevelFilter::DEBUG.enabled(Level::WARN) { return 17; }
+    0
+}
+
+fn fields() -> u8 {
+    let mut f = Fields::new();
+    let t = match Text::new(b"GET") { Ok(t) => t, Err(_) => return 18 };
+    if let Err(_) = f.record(b"method", Value::Text(t)) { return 19; }
+    if let Err(_) = f.record(b"status", Value::U64(200)) { return 20; }
+    if let Err(_) = f.record(b"cached", Value::Bool(false)) { return 21; }
+    if let Err(_) = f.record(b"delta", Value::Signed(-42)) { return 22; }
+    if let Err(_) = f.record(b"size", Value::U64(0)) { return 23; }
+    if let Err(_) = f.record(b"cost", Value::U64(0)) { return 24; }
+    match f.record(b"id", Value::U64(1)) { Err(Error::Full) => {}, _ => return 25 }
+    if let Err(_) = f.record(b"status", Value::U64(304)) { return 26; }
+    if f.len() != 6 { return 27; }
+    match f.get(b"status") { Ok(Value::U64(304)) => {}, _ => return 28 }
+    match f.get(b"missing") { Err(Error::Missing) => {}, _ => return 29 }
+    let mut visitor = Count { count: 0 };
+    f.visit(&mut visitor);
+    if visitor.count != 6 { return 30; }
+    match Text::new(&[1u8; 49]) { Err(Error::TextTooLong) => {}, _ => return 31 }
+    match Metadata::new(b"", b"ops", Level::INFO) { Err(Error::EmptyName) => {}, _ => return 32 }
+    0
+}
+
+fn spans(span: Span, meta: Metadata) -> u8 {
+    let mut d = Dispatch::new(Registry::<12>::new());
+    let child = match span.child(2) { Ok(s) => s, Err(_) => return 33 };
+    let empty = Fields::new();
+    match d.new_span(child, meta, empty) { Err(Error::InvalidSpan) => {}, _ => return 34 }
+    match d.new_span(span, meta, empty) { Ok(true) => {}, _ => return 35 }
+    match d.new_span(span, meta, empty) { Err(Error::Duplicate) => {}, _ => return 36 }
+    if let Err(_) = d.enter(span) { return 37; }
+    match d.new_span(child, meta, empty) { Ok(true) => {}, _ => return 38 }
+    if let Err(_) = d.enter(child) { return 39; }
+    match d.exit(span) { Err(Error::Unbalanced) => {}, _ => return 40 }
+    match d.try_close(child) { Err(Error::Active) => {}, _ => return 41 }
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"status", Value::U64(201)) { return 42; }
+    if let Err(_) = d.record(child, fields) { return 43; }
+    if let Err(_) = d.event(meta, fields) { return 44; }
+    if let Err(_) = d.record_follows_from(child, span) { return 45; }
+    if let Err(_) = d.exit(child) { return 46; }
+    match d.current_span() {
+        Parent::Span(s) => if s.span_id != 1 { return 47; },
+        _ => return 48,
+    }
+    if let Err(_) = d.exit(span) { return 49; }
+    match d.try_close(span) { Err(Error::HasChildren) => {}, _ => return 50 }
+    if let Err(_) = d.try_close(child) { return 51; }
+    if let Err(_) = d.try_close(span) { return 52; }
+    match d.enter(span) { Err(Error::InvalidSpan) => {}, _ => return 53 }
+    match d.subscriber().get(5) {
+        Ok(Notification::Event(e)) => {
+            match e.parent { Parent::Span(s) => if s.span_id != 2 { return 54; }, _ => return 55 }
+            if !e.metadata.name.is(b"request") || !e.metadata.level.equals(Level::INFO) { return 56; }
+            match e.fields.get(b"status") { Ok(Value::U64(201)) => {}, _ => return 57 }
+        },
+        _ => return 58,
+    }
+    if d.subscriber().len() != 11 { return 59; }
+    d.subscriber_mut().clear();
+    if let Ok(_) = d.subscriber().get(0) { return 60; }
+    0
+}
+
+async fn pause() -> u8 {
+    rokio::task::yield_now().await;
+    rokio::task::yield_now().await;
+    42
+}
+
+fn polls(span: Span, meta: Metadata) -> u8 {
+    let mut d = Dispatch::new(Registry::<7>::new());
+    if let Err(_) = d.new_span(span, meta, Fields::new()) { return 61; }
+    match rokio::block_on(pause().instrument(span, &mut d)) {
+        Ok(Ok(42)) => {}, _ => return 62,
+    }
+    if d.subscriber().len() != 7 { return 63; }
+    let mut i = 1usize;
+    while i < 7 {
+        match d.subscriber().get(i) { Ok(Notification::Enter(_)) => {}, _ => return 64 }
+        match d.subscriber().get(i + 1) { Ok(Notification::Exit(_)) => {}, _ => return 65 }
+        i += 2;
+    }
+    match d.enter(span) { Err(Error::Full) => {}, _ => return 66 }
+    match d.current_span() { Parent::Root => {}, _ => return 67 }
+    let mut small = Dispatch::new(Registry::<2>::new());
+    if let Err(_) = small.new_span(span, meta, Fields::new()) { return 68; }
+    match rokio::block_on(pause().instrument(span, &mut small)) {
+        Ok(Err(Error::Full)) => {}, _ => return 69,
+    }
+    match small.current_span() { Parent::Root => {}, _ => return 70 }
+    0
+}
+
+pub fn run() -> u8 {
+    let f = filters();
+    if f != 0 { return f; }
+    let checked = fields();
+    if checked != 0 { return checked; }
+    let span = Span::request(17);
+    let meta = match Metadata::new(b"http", b"request", Level::INFO) {
+        Ok(m) => m, Err(_) => return 71,
+    };
+    let status = spans(span, meta);
+    if status != 0 { return status; }
+    let next = polls(span, meta);
+    if next != 0 { return next; }
+    targets(span)
+}
+
+async fn pending() { rokio::task::yield_now().await; }
+
+fn targets(span: Span) -> u8 {
+    let mut log = rastro::filter::Targets::new(Registry::<5>::new())
+        .with_default(LevelFilter::ERROR);
+    if let Err(_) = log.set_target(b"http", LevelFilter::TRACE) { return 72; }
+    if let Err(_) = log.set_target(b"http", LevelFilter::INFO) { return 73; }
+    let mut d = Dispatch::new(log);
+    match rastro::debug_span!(d, span, b"http", b"req", Fields::new()) {
+        Ok(false) => {}, _ => return 74,
+    }
+    match rastro::info_span!(d, span, b"http", b"req", Fields::new()) {
+        Ok(true) => {}, _ => return 75,
+    }
+    match rastro::warn!(d, b"db", b"cache", Fields::new()) {
+        Ok(false) => {}, _ => return 76,
+    }
+    match rastro::error!(d, b"db", b"cache", Fields::new()) {
+        Ok(true) => {}, _ => return 77,
+    }
+    {
+        let mut task = pending().instrument(span, &mut d);
+        let mut wait = core::Wait::Runnable;
+        let mut cx = Context(&mut wait);
+        match task.poll(&mut cx) { Poll::Pending => {}, _ => return 78 }
+        // Cancel by dropping the suspended future in place.
+    }
+    match d.current_span() { Parent::Root => {}, _ => return 79 }
+    if let Err(_) = d.try_close(span) { return 80; }
+    if d.into_inner().into_inner().len() != 5 { return 81; }
+    0
+}

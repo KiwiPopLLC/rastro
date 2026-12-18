@@ -1,0 +1,64 @@
+//! Exact, case-sensitive target overrides. Filtering a span also filters
+//! registration, so its children must use a live parent.
+use crate::subscriber::{Error, LevelFilter, Metadata, Notification, Subscriber};
+use crate::Text;
+
+#[derive(Copy, Drop)]
+enum Rule { Empty, Target(Text, LevelFilter) }
+
+#[derive(Drop)]
+pub struct Targets<S> {
+    inner: S,
+    default: LevelFilter,
+    rules: [Rule; 8],
+}
+
+impl<S: Subscriber> Targets<S> {
+    pub fn new(inner: S) -> Targets<S> {
+        Targets { inner, default: LevelFilter::OFF, rules: [Rule::Empty; 8] }
+    }
+
+    pub fn with_default(mut self, default: LevelFilter) -> Targets<S> {
+        self.default = default;
+        self
+    }
+
+    pub fn set_target<const N: usize>(&mut self, name: &[u8; N], level: LevelFilter) -> Result<(), Error> {
+        if N == 0 { return Err(Error::EmptyName); }
+        let text = match Text::new(name) { Ok(t) => t, Err(e) => return Err(e) };
+        let mut i = 0usize;
+        while i < 8 {
+            match &self.rules[i] {
+                Rule::Empty => break,
+                Rule::Target(target, _) => if target.is(name) { break; },
+            }
+            i += 1;
+        }
+        if i == 8 { return Err(Error::Full); }
+        self.rules[i] = Rule::Target(text, level);
+        Ok(())
+    }
+
+    pub fn inner(&self) -> &S { &self.inner }
+    pub fn into_inner(self) -> S { self.inner }
+}
+
+impl<S: Subscriber> Subscriber for Targets<S> {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        let mut i = 0usize;
+        while i < 8 {
+            match &self.rules[i] {
+                Rule::Empty => break,
+                Rule::Target(target, level) => if target.equals(&metadata.target) {
+                    return level.enabled(metadata.level) && self.inner.enabled(metadata);
+                },
+            }
+            i += 1;
+        }
+        self.default.enabled(metadata.level) && self.inner.enabled(metadata)
+    }
+
+    fn record(&mut self, notification: Notification) -> Result<(), Error> {
+        self.inner.record(notification)
+    }
+}

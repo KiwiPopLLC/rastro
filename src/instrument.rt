@@ -1,0 +1,47 @@
+//! The enter/exit pair encloses a single poll. No span stays entered while
+//! the executor runs another task, including when this future is canceled.
+use crate::{Dispatch, Span};
+use crate::subscriber::{Error, Subscriber};
+
+#[derive(Drop)]
+pub struct Instrumented<'a, F, S> {
+    pin inner: F,
+    dispatch: &'a mut Dispatch<S>,
+    span: Span,
+}
+
+pub trait Instrument {
+    fn instrument<'a, S: Subscriber>(
+        self, span: Span, dispatch: &'a mut Dispatch<S>
+    ) -> Instrumented<'a, Self, S>;
+}
+
+impl<F: Future> Instrument for F {
+    fn instrument<'a, S: Subscriber>(
+        self, span: Span, dispatch: &'a mut Dispatch<S>
+    ) -> Instrumented<'a, F, S> {
+        Instrumented { inner: self, dispatch, span }
+    }
+}
+
+impl<'a, F: Future + Drop, S: Subscriber> Future for Instrumented<'a, F, S>
+where F::Output: Drop,
+{
+    type Output = Result<F::Output, Error>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Err(e) = self.dispatch.enter(self.span) { return Poll::Ready(Err(e)); }
+        match self.inner.poll(cx) {
+            Poll::Pending => match self.dispatch.exit(self.span) {
+                Ok(()) => Poll::Pending,
+                Err(e) => Poll::Ready(Err(e)),
+            },
+            Poll::Ready(value) => match self.dispatch.exit(self.span) {
+                Ok(()) => Poll::Ready(Ok(value)),
+                Err(e) => Poll::Ready(Err(e)),
+            },
+        }
+    }
+
+    fn finish(pin self) {}
+}

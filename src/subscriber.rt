@@ -1,0 +1,242 @@
+//! Dispatch is task-local by ownership. Span creation, entry and closure
+//! are distinct so callers can enter a span again after a suspension.
+use crate::{Span, Fields, Text};
+
+#[derive(Copy, Drop)]
+pub enum Error {
+    EmptyName, TextTooLong, Missing, Full, InvalidSpan, Duplicate,
+    Unbalanced, Active, HasChildren, Rejected,
+}
+
+#[derive(Copy, Drop)]
+pub struct Level(u8);
+
+impl Level {
+    pub const ERROR: Level = Level(1);
+    pub const WARN: Level = Level(2);
+    pub const INFO: Level = Level(3);
+    pub const DEBUG: Level = Level(4);
+    pub const TRACE: Level = Level(5);
+
+    pub fn equals(&self, other: Level) -> bool { self.0 == other.0 }
+}
+
+#[derive(Copy, Drop)]
+pub struct LevelFilter(u8);
+
+impl LevelFilter {
+    pub const OFF: LevelFilter = LevelFilter(0);
+    pub const ERROR: LevelFilter = LevelFilter(1);
+    pub const WARN: LevelFilter = LevelFilter(2);
+    pub const INFO: LevelFilter = LevelFilter(3);
+    pub const DEBUG: LevelFilter = LevelFilter(4);
+    pub const TRACE: LevelFilter = LevelFilter(5);
+
+    pub fn enabled(&self, level: Level) -> bool { level.0 <= self.0 }
+}
+
+#[derive(Copy, Drop)]
+pub struct Metadata {
+    pub target: Text,
+    pub name: Text,
+    pub level: Level,
+}
+
+impl Metadata {
+    pub fn new<const T: usize, const N: usize>(
+        target: &[u8; T], name: &[u8; N], level: Level
+    ) -> Result<Metadata, Error> {
+        if N == 0 || T == 0 { return Err(Error::EmptyName); }
+        let target = match Text::new(target) { Ok(t) => t, Err(e) => return Err(e) };
+        let name = match Text::new(name) { Ok(t) => t, Err(e) => return Err(e) };
+        Ok(Metadata { target, name, level })
+    }
+}
+
+#[derive(Copy, Drop)]
+pub enum Parent { Root, Span(Span) }
+
+#[derive(Copy, Drop)]
+pub struct Event { pub parent: Parent, pub metadata: Metadata, pub fields: Fields }
+
+#[derive(Copy, Drop)]
+pub enum Notification {
+    NewSpan(Span, Metadata, Fields),
+    Record(Span, Fields),
+    FollowsFrom(Span, Span),
+    Enter(Span),
+    Event(Event),
+    Exit(Span),
+    Close(Span),
+}
+
+pub trait Subscriber {
+    fn enabled(&self, metadata: &Metadata) -> bool { true }
+    fn record(&mut self, notification: Notification) -> Result<(), Error>;
+}
+
+#[derive(Copy, Drop)]
+enum Entry { Vacant, Occupied(Notification) }
+
+#[derive(Drop)]
+pub struct Registry<const N: usize> { entries: [Entry; N], len: usize }
+
+impl<const N: usize> Registry<N> {
+    pub fn new() -> Registry<N> { Registry { entries: [Entry::Vacant; N], len: 0 } }
+    pub fn len(&self) -> usize { self.len }
+
+    pub fn get(&self, index: usize) -> Result<&Notification, Error> {
+        if index >= self.len || index >= N { return Err(Error::Missing); }
+        match &self.entries[index] {
+            Entry::Occupied(n) => Ok(n),
+            Entry::Vacant => Err(Error::Missing),
+        }
+    }
+
+    pub fn clear(&mut self) { self.len = 0; }
+}
+
+impl<const N: usize> Subscriber for Registry<N> {
+    fn record(&mut self, notification: Notification) -> Result<(), Error> {
+        if self.len >= N { return Err(Error::Full); }
+        self.entries[self.len] = Entry::Occupied(notification);
+        self.len += 1;
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+pub struct Dispatch<S> {
+    subscriber: S,
+    max_level: LevelFilter,
+    live: [Parent; 8],
+    stack: [Parent; 8],
+    depth: usize,
+}
+
+fn equal(a: &Span, b: &Span) -> bool {
+    a.trace_id == b.trace_id && a.span_id == b.span_id && a.parent_id == b.parent_id
+}
+
+impl<S: Subscriber> Dispatch<S> {
+    pub fn new(subscriber: S) -> Dispatch<S> {
+        Dispatch {
+            subscriber, max_level: LevelFilter::TRACE,
+            live: [Parent::Root; 8], stack: [Parent::Root; 8], depth: 0,
+        }
+    }
+
+    pub fn with_max_level(mut self, level: LevelFilter) -> Dispatch<S> {
+        self.max_level = level;
+        self
+    }
+
+    pub fn subscriber(&self) -> &S { &self.subscriber }
+    pub fn subscriber_mut(&mut self) -> &mut S { &mut self.subscriber }
+    pub fn into_inner(self) -> S { self.subscriber }
+
+    pub fn enabled(&self, metadata: &Metadata) -> bool {
+        self.max_level.enabled(metadata.level) && self.subscriber.enabled(metadata)
+    }
+
+    pub fn current_span(&self) -> Parent {
+        if self.depth == 0 { Parent::Root } else { self.stack[self.depth - 1] }
+    }
+
+    fn find(&self, span: Span) -> Result<usize, Error> {
+        let mut i = 0usize;
+        while i < 8 {
+            if let Parent::Span(s) = self.live[i] {
+                if equal(&s, &span) { return Ok(i); }
+            }
+            i += 1;
+        }
+        Err(Error::InvalidSpan)
+    }
+
+    pub fn new_span(&mut self, span: Span, meta: Metadata, fields: Fields) -> Result<bool, Error> {
+        if !self.enabled(&meta) { return Ok(false); }
+        if span.span_id == 0 || (span.span_id == 1) != (span.parent_id == 0) {
+            return Err(Error::InvalidSpan);
+        }
+        let mut vacant = 8usize;
+        let mut parent = span.parent_id == 0;
+        let mut i = 0usize;
+        while i < 8 {
+            match self.live[i] {
+                Parent::Root => vacant = i,
+                Parent::Span(s) => if s.trace_id == span.trace_id {
+                    if s.span_id == span.span_id { return Err(Error::Duplicate); }
+                    if s.span_id == span.parent_id { parent = true; }
+                },
+            }
+            i += 1;
+        }
+        if !parent { return Err(Error::InvalidSpan); }
+        if vacant >= 8 { return Err(Error::Full); }
+        if let Err(e) = self.subscriber.record(Notification::NewSpan(span, meta, fields)) { return Err(e); }
+        self.live[vacant] = Parent::Span(span);
+        Ok(true)
+    }
+
+    pub fn record(&mut self, span: Span, fields: Fields) -> Result<(), Error> {
+        if let Err(e) = self.find(span) { return Err(e); }
+        self.subscriber.record(Notification::Record(span, fields))
+    }
+
+    pub fn record_follows_from(&mut self, span: Span, prior: Span) -> Result<(), Error> {
+        if let Err(e) = self.find(span) { return Err(e); }
+        if let Err(e) = self.find(prior) { return Err(e); }
+        if equal(&span, &prior) { return Err(Error::InvalidSpan); }
+        self.subscriber.record(Notification::FollowsFrom(span, prior))
+    }
+
+    pub fn enter(&mut self, span: Span) -> Result<(), Error> {
+        if let Err(e) = self.find(span) { return Err(e); }
+        if self.depth >= 8 { return Err(Error::Full); }
+        if let Err(e) = self.subscriber.record(Notification::Enter(span)) { return Err(e); }
+        self.stack[self.depth] = Parent::Span(span);
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// Always restore the previous parent on a balanced exit, even on sink failure.
+    pub fn exit(&mut self, span: Span) -> Result<(), Error> {
+        match self.current_span() {
+            Parent::Span(s) => if !equal(&s, &span) { return Err(Error::Unbalanced); },
+            Parent::Root => return Err(Error::Unbalanced),
+        }
+        self.depth -= 1;
+        self.subscriber.record(Notification::Exit(span))
+    }
+
+    pub fn event(&mut self, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        if !self.enabled(&metadata) { return Ok(false); }
+        let event = Event { parent: self.current_span(), metadata, fields };
+        match self.subscriber.record(Notification::Event(event)) {
+            Ok(()) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn try_close(&mut self, span: Span) -> Result<(), Error> {
+        let index = match self.find(span) { Ok(i) => i, Err(e) => return Err(e) };
+        let mut i = 0usize;
+        while i < 8 {
+            if i < self.depth {
+                if let Parent::Span(s) = self.stack[i] {
+                    if equal(&s, &span) { return Err(Error::Active); }
+                }
+            }
+            if let Parent::Span(s) = self.live[i] {
+                if s.trace_id == span.trace_id && s.parent_id == span.span_id {
+                    return Err(Error::HasChildren);
+                }
+            }
+            i += 1;
+        }
+        if let Err(e) = self.subscriber.record(Notification::Close(span)) { return Err(e); }
+        self.live[index] = Parent::Root;
+        Ok(())
+    }
+}
