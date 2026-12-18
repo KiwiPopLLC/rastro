@@ -9,10 +9,14 @@ pub struct Text {
 
 impl Text {
     pub fn new<const N: usize>(value: &[u8; N]) -> Result<Text, Error> {
-        if N > 48 { return Err(Error::TextTooLong); }
-        let mut text = Text { bytes: [0u8; 48], len: N };
+        Text::from_prefix(value, N)
+    }
+
+    pub fn from_prefix<const N: usize>(value: &[u8; N], len: usize) -> Result<Text, Error> {
+        if len > N || len > 48 { return Err(Error::TextTooLong); }
+        let mut text = Text { bytes: [0u8; 48], len };
         let mut i = 0usize;
-        while i < N { text.bytes[i] = value[i]; i += 1; }
+        while i < len { text.bytes[i] = value[i]; i += 1; }
         Ok(text)
     }
 

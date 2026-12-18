@@ -1,0 +1,74 @@
+use rastro::{Dispatch, EnvFilter, Fields, Registry, LevelFilter, Level, Metadata, Notification, Span};
+use rastro::filter::{ParseError, ParseErrorKind};
+use rastro::layer::{Layer, SubscriberExt};
+use rastro::subscriber::Error;
+
+#[derive(Drop)]
+struct Observer { events: usize, other: usize }
+impl Layer for Observer {
+    fn on_notification(&mut self, n: &Notification) {
+        match n { Notification::Event(_) => self.events += 1, _ => self.other += 1 }
+    }
+}
+
+fn fields(calls: &mut usize) -> Fields { *calls += 1; Fields::new() }
+
+pub fn run() -> u8 {
+    let filter = match EnvFilter::try_new(b"warn,api=info,api::db=off,api = DeBuG,io") {
+        Ok(f) => f, _ => return 151,
+    };
+    let mut d = Dispatch::new(Registry::<6>::new()
+        .with(Observer { events: 0, other: 0 }).with(filter));
+    let mut count = 0usize;
+    match rastro::error!(d, b"api::db::pool", b"query", fields(&mut count)) {
+        Ok(false) => {}, _ => return 152,
+    }
+    match rastro::debug!(d, b"api::handler", b"request", fields(&mut count)) {
+        Ok(true) => {}, _ => return 153,
+    }
+    match rastro::trace!(d, b"io", b"read", fields(&mut count)) {
+        Ok(true) => {}, _ => return 154,
+    }
+    match rastro::info!(d, b"background", b"tick", fields(&mut count)) {
+        Ok(false) => {}, _ => return 155,
+    }
+    if count != 2 { return 156; }
+    let span = Span::request(4);
+    match rastro::info_span!(d, span, b"api", b"req", Fields::new()) {
+        Ok(true) => {}, _ => return 157,
+    }
+    if let Err(_) = d.enter(span) { return 158; }
+    match d.subscriber_mut().layer_mut().reload(b"trace,api=no") {
+        Err(ParseError { offset: 10, kind: ParseErrorKind::Level }) => {}, _ => return 159,
+    }
+    match rastro::trace!(d, b"api", b"debug", fields(&mut count)) {
+        Ok(false) => {}, _ => return 160,
+    }
+    if let Err(_) = d.subscriber_mut().layer_mut().reload(b"off") { return 161; }
+    match rastro::error!(d, b"api", b"error", fields(&mut count)) { Ok(false) => {}, _ => return 162 }
+    if let Err(_) = d.exit(span) { return 163; }
+    if let Err(_) = d.try_close(span) { return 164; }
+    if let Err(_) = d.subscriber_mut().layer_mut().reload(b"5") { return 165; }
+    match rastro::trace!(d, b"api", b"full", fields(&mut count)) {
+        Err(Error::Full) => {}, _ => return 166,
+    }
+    let observer = d.subscriber().inner().layer();
+    if observer.events != 2 || observer.other != 4 || count != 3 { return 167; }
+    if d.into_inner().into_inner().into_inner().len() != 6 { return 168; }
+    match EnvFilter::try_new(b"a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q") {
+        Err(ParseError { offset: 32, kind: ParseErrorKind::TooMany }) => {}, _ => return 169,
+    }
+    match EnvFilter::try_new(b"api[request]=warn") {
+        Err(ParseError { offset: 3, kind: ParseErrorKind::Target }) => {}, _ => return 170,
+    }
+    if let Ok(_) = EnvFilter::from_prefix(b"warn", 5) { return 171; }
+    let empty = match EnvFilter::try_new(b"") { Ok(f) => f, _ => return 172 };
+    let error = match Metadata::new(b"db", b"query", Level::ERROR) { Ok(m) => m, _ => return 173 };
+    let warn = match Metadata::new(b"db", b"query", Level::WARN) { Ok(m) => m, _ => return 174 };
+    if !empty.enabled(&error) || empty.enabled(&warn) { return 175; }
+    let prefix = match EnvFilter::from_prefix(b"debug,db=off!", 12) { Ok(f) => f, _ => return 176 };
+    if prefix.enabled(&error) { return 177; }
+    let layered = Dispatch::new(Registry::<1>::new().with(LevelFilter::ERROR));
+    if !layered.enabled(&error) || layered.enabled(&warn) { return 178; }
+    0
+}
