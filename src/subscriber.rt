@@ -199,6 +199,13 @@ impl<S: Subscriber> Dispatch<S> {
         if self.depth == 0 { Parent::Root } else { self.stack[self.depth - 1] }
     }
 
+    pub fn metadata(&self, span: Span) -> core::Option<Metadata> {
+        if let Ok(i) = self.find(span) {
+            if let Activity::Active(meta, _) = self.metadata[i] { return core::Option::Some(meta); }
+        }
+        core::Option::None
+    }
+
     fn find(&self, span: Span) -> Result<usize, Error> {
         let mut i = 0usize;
         while i < 8 {

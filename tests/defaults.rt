@@ -143,6 +143,7 @@ fn scopes() -> u8 {
 }
 
 fn disabled() -> u8 {
+    let code = span_calls(); if code != 0 { return code; }
     let none = Span::none();
     if !none.is_disabled() || !none.or_current().is_none() { return 242; }
     if let core::Option::Some(_) = none.id() { return 243; }
@@ -195,4 +196,31 @@ pub fn run() -> u8 {
     }
     if !emit() || emit() { return 189; }
     0
+}
+
+fn span_api() -> u8 {
+    let span = Span::request(301);
+    let prior = Span::request(302);
+    if let core::Option::Some(_) = span.metadata() { return 191; }
+    match rastro::info_span!(span, b"app", b"work", Fields::new()) { Ok(true) => {}, _ => return 192 }
+    match rastro::info_span!(prior, b"app", b"prior", Fields::new()) { Ok(true) => {}, _ => return 193 }
+    match span.metadata() {
+        core::Option::Some(m) => if !m.target().is(b"app") || !m.name().is(b"work") { return 194; },
+        _ => return 195,
+    }
+    match span.record(b"n", Value::U64(42)) { Ok(true) => {}, _ => return 196 }
+    match span.follows_from(prior) { Ok(true) => {}, _ => return 197 }
+    match span.follows_from(Span::none()) { Ok(false) => {}, _ => return 198 }
+    match Span::none().record_all(Fields::new()) { Ok(false) => {}, _ => return 199 }
+    match dispatcher::try_close(span) { Ok(true) => {}, _ => return 200 }
+    if let core::Option::Some(_) = span.metadata() { return 201; }
+    match span.record(b"n", Value::U64(43)) { Err(Error::InvalidSpan) => 0, _ => 202 }
+}
+
+fn span_calls() -> u8 {
+    let mut d = Dispatch::new(Registry::<5>::new());
+    let code = dispatcher::with_default(&mut d, span_api);
+    if code != 0 { return code; }
+    match d.subscriber().get(2) { Ok(Notification::Record(_, f)) => if f.len() != 1 { return 203; }, _ => return 204 }
+    match d.subscriber().get(3) { Ok(Notification::FollowsFrom(_, p)) => if p.trace_id == 302 { 0 } else { 205 }, _ => 206 }
 }

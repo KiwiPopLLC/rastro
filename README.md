@@ -389,3 +389,14 @@ Rastro builds fields at runtime. For a possible presence match,
 `Subscriber::event_enabled` and `Layer::event_enabled` callbacks receive
 the event and current scope before recording. A rejection returns
 `Ok(false)` without notifying observers.
+
+### Span methods on the default dispatch
+
+Use `span.metadata()`, `span.record(b"key", value)`,
+`span.record_all(fields)` and `span.follows_from(prior)` inside the
+dispatch that registered the span. These IDs do not retain their
+originating dispatch. Metadata is a copy and becomes unavailable through
+the span after close. Explicit dispatches also offer `d.metadata(span)`.
+Record and link operations return `Ok(false)` for disabled spans.
+Recording on a closed ID returns `Error::InvalidSpan`. Rastro accepts
+new field names at runtime within its field capacity.

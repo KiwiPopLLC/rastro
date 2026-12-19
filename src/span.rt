@@ -90,3 +90,26 @@ impl<'a, S: Subscriber> Drop for Entered<'a, S> {
         }
     }
 }
+
+impl Span {
+    pub fn metadata(&self) -> core::Option<Metadata> {
+        crate::dispatcher::span_metadata(*self)
+    }
+
+    pub fn record<const N: usize>(&self, name: &[u8; N], value: crate::Value) -> Result<bool, Error> {
+        if self.is_disabled() { return Ok(false); }
+        let mut fields = Fields::new();
+        if let Err(e) = fields.record(name, value) { return Err(e); }
+        self.record_all(fields)
+    }
+
+    pub fn record_all(&self, fields: Fields) -> Result<bool, Error> {
+        if self.is_disabled() { return Ok(false); }
+        crate::dispatcher::record(*self, fields)
+    }
+
+    pub fn follows_from(&self, prior: Span) -> Result<bool, Error> {
+        if self.is_disabled() || prior.is_disabled() { return Ok(false); }
+        crate::dispatcher::record_follows_from(*self, prior)
+    }
+}

@@ -21,7 +21,7 @@ enum Action {
 #[derive(Copy, Drop)]
 enum Slot {
     Empty,
-    Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent),
+    Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent, fn(*mut u8, Span) -> core::Option<Metadata>),
 }
 
 struct State { global: Slot, local: Slot, busy: bool, installed: bool }
@@ -59,8 +59,25 @@ fn parent<S: Subscriber>(ptr: *mut u8) -> Parent {
     unsafe { (*(ptr as *mut Dispatch<S>)).current_span() }
 }
 
+fn metadata<S: Subscriber>(ptr: *mut u8, span: Span) -> core::Option<Metadata> {
+    // bind pairs this callback with a live Dispatch<S>. Return a copy so
+    // the borrow ends before the dispatch can be released or replaced.
+    unsafe { (*(ptr as *mut Dispatch<S>)).metadata(span) }
+}
+
+pub fn span_metadata(span: Span) -> core::Option<Metadata> {
+    match acquire() {
+        Slot::Empty => core::Option::None,
+        Slot::Bound(ptr, _, _, lookup) => {
+            let result = lookup(ptr, span);
+            unsafe { (*STATE.get()).busy = false; }
+            result
+        }
+    }
+}
+
 fn bind<S: Subscriber>(ptr: *mut Dispatch<S>) -> Slot {
-    Slot::Bound(ptr as *mut u8, handle::<S>, parent::<S>)
+    Slot::Bound(ptr as *mut u8, handle::<S>, parent::<S>, metadata::<S>)
 }
 
 // A nested trace from enabled(), record() or an observer is suppressed.
@@ -69,14 +86,14 @@ fn acquire() -> Slot {
     let state = unsafe { &mut *STATE.get() };
     if state.busy { return Slot::Empty; }
     let slot = match state.local { Slot::Empty => state.global, scoped => scoped };
-    if let Slot::Bound(_, _, _) = slot { state.busy = true; }
+    if let Slot::Bound(_, _, _, _) = slot { state.busy = true; }
     slot
 }
 
 fn send(action: Action) -> Result<bool, Error> {
     match acquire() {
         Slot::Empty => Ok(false),
-        Slot::Bound(ptr, call, _) => {
+        Slot::Bound(ptr, call, _, _) => {
             let result = call(ptr, action);
             unsafe { (*STATE.get()).busy = false; }
             result
@@ -87,7 +104,7 @@ fn send(action: Action) -> Result<bool, Error> {
 pub fn current_span() -> Parent {
     match acquire() {
         Slot::Empty => Parent::Root,
-        Slot::Bound(ptr, _, read) => {
+        Slot::Bound(ptr, _, read, _) => {
             let span = read(ptr);
             unsafe { (*STATE.get()).busy = false; }
             span
@@ -130,7 +147,7 @@ pub enum SetGlobalDefaultError { AlreadySet, Storage }
 pub fn set_global_default<S: Subscriber + Drop + 'static>(
     dispatch: Dispatch<S>
 ) -> Result<(), SetGlobalDefaultError> {
-    if let Slot::Bound(_, _, _) = unsafe { (*STATE.get()).global } {
+    if let Slot::Bound(_, _, _, _) = unsafe { (*STATE.get()).global } {
         return Err(SetGlobalDefaultError::AlreadySet);
     }
     let size = mem::size_of::<Dispatch<S>>();
