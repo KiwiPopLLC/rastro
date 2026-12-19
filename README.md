@@ -34,6 +34,11 @@ The [integration test](tests/main.rt) interleaves two [Rokio](https://github.com
 tasks across two yields each. It checks the root, child and restored root
 IDs, event payloads, out-of-range reads and full buffers. The expected
 stdout sequence is `ABABAB`, with exit status zero.
+The [interleaved requests](tests/main.rt) use Rokio's `task_local!` to
+hold separate request spans. Each task reads its own span again after
+each yield. The test checks parent IDs and confirms the key is unset
+after both requests complete. This integration requires Rokio's
+task-local support in the test manifest only.
 
 ## Structured subscribers
 

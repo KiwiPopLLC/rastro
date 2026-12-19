@@ -11,6 +11,8 @@ use rastro::{Span, Error, Memory};
 use rokio::Runtime;
 use rokio::task::yield_now;
 
+rokio::task_local! { static REQUEST: Span; }
+
 fn mark(marker: u8) {
     // The marker stays live for the single-byte synchronous stdout write.
     unsafe { os::write(1, &raw const marker, 1); }
@@ -18,15 +20,18 @@ fn mark(marker: u8) {
 
 // The two tasks borrow distinct capture buffers. Emit their IDs to stdout
 // so the host can also check the order of execution across both buffers.
-async fn request(span: Span, sink: &mut Memory<3>, marker: u8) {
-    let child = match span.child(2) { Ok(c) => c, Err(_) => return };
+async fn request(sink: &mut Memory<3>, marker: u8) {
+    let span = match REQUEST.get() { Ok(s) => s, Err(_) => return };
     if let Err(_) = span.emit(sink, 10, 0) { return; }
     mark(marker);
     yield_now().await;
+    let active = match REQUEST.try_get() { Ok(s) => s, Err(_) => return };
+    let child = match active.child(2) { Ok(c) => c, Err(_) => return };
     if let Err(_) = child.emit(sink, 11, 42) { return; }
     mark(marker);
     yield_now().await;
-    if let Err(_) = span.emit(sink, 12, 200) { return; }
+    let last = match REQUEST.get() { Ok(s) => s, Err(_) => return };
+    if let Err(_) = last.emit(sink, 12, 200) { return; }
     mark(marker);
 }
 
@@ -64,9 +69,10 @@ fn main() -> u8 {
     let mut second = Memory::<3>::new();
     if let Ok(_) = first.get(0) { return 1; }
     let tasks = Runtime::new()
-        .spawn(request(Span::request(7), &mut first, b'A'))
-        .spawn(request(Span::request(9), &mut second, b'B'));
+        .spawn(REQUEST.scope(Span::request(7), request(&mut first, b'A')))
+        .spawn(REQUEST.scope(Span::request(9), request(&mut second, b'B')));
     if let Err(_) = tasks.run() { return 2; }
+    if let Ok(_) = REQUEST.try_get() { return 10; }
     if !check(&first, 7) || !check(&second, 9) { return 3; }
     let root = Span::request(11);
     match root.emit(&mut first, 13, 0) { Err(Error::Full) => {}, _ => return 4 }
