@@ -22,7 +22,8 @@ enum Action {
 #[derive(Copy, Drop)]
 enum Slot {
     Empty,
-    Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent, fn(*mut u8, Span) -> core::Option<(Metadata, crate::field::FieldSet)>),
+    Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent, fn(*mut u8, Span) -> core::Option<(Metadata, crate::field::FieldSet)>,
+        fn(*mut u8, Parent, Metadata, Fields) -> Result<Span, Error>),
 }
 
 #[derive(Copy, Drop)]
@@ -93,12 +94,19 @@ pub(crate) fn describe(span: Span) -> core::Option<(Metadata, crate::field::Fiel
     let current = acquire();
     match current.slot {
         Slot::Empty => core::Option::None,
-        Slot::Bound(ptr, _, _, lookup) => lookup(ptr, span),
+        Slot::Bound(ptr, _, _, lookup, _) => lookup(ptr, span),
     }
 }
 
+fn create<S: Subscriber>(ptr: *mut u8, parent: Parent, meta: Metadata, fields: Fields) -> Result<Span, Error> {
+    // bind pairs the concrete dispatch with this callback. Current keeps
+    // its owner live and excludes concurrent access until the call ends.
+    let dispatch = unsafe { &mut *(ptr as *mut Dispatch<S>) };
+    dispatch.create_span_child_of(parent, meta, fields)
+}
+
 fn bind<S: Subscriber>(ptr: *mut Dispatch<S>) -> Slot {
-    Slot::Bound(ptr as *mut u8, handle::<S>, parent::<S>, metadata::<S>)
+    Slot::Bound(ptr as *mut u8, handle::<S>, parent::<S>, metadata::<S>, create::<S>)
 }
 
 // Each owned default has a stable address and one guard. Only the active
@@ -186,7 +194,7 @@ impl Current {
     fn send(&mut self, action: Action) -> Result<bool, Error> {
         match self.slot {
             Slot::Empty => Ok(false),
-            Slot::Bound(ptr, call, _, _) => call(ptr, action),
+            Slot::Bound(ptr, call, _, _, _) => call(ptr, action),
         }
     }
 
@@ -196,6 +204,18 @@ impl Current {
 
     pub fn span_enabled(&mut self, metadata: &Metadata) -> bool {
         match self.send(Action::SpanEnabled(*metadata)) { Ok(true) => true, _ => false }
+    }
+
+    pub fn create_span(&mut self, meta: Metadata, fields: Fields) -> Result<Span, Error> {
+        let parent = self.current_span();
+        self.create_span_child_of(parent, meta, fields)
+    }
+
+    pub fn create_span_child_of(&mut self, parent: Parent, meta: Metadata, fields: Fields) -> Result<Span, Error> {
+        match self.slot {
+            Slot::Empty => Ok(Span::none()),
+            Slot::Bound(ptr, _, _, _, open) => open(ptr, parent, meta, fields),
+        }
     }
 
     pub fn new_span(&mut self, span: Span, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
@@ -214,7 +234,7 @@ impl Current {
     pub fn current_span(&self) -> Parent {
         match self.slot {
             Slot::Empty => Parent::Root,
-            Slot::Bound(ptr, _, read, _) => read(ptr),
+            Slot::Bound(ptr, _, read, _, _) => read(ptr),
         }
     }
 
@@ -262,7 +282,7 @@ fn acquire() -> Current {
     } else {
         view.slot = match state.local { Slot::Empty => state.global, scoped => scoped };
     }
-    if let Slot::Bound(_, _, _, _) = view.slot { state.busy = true; }
+    if let Slot::Bound(_, _, _, _, _) = view.slot { state.busy = true; }
     view
 }
 
@@ -299,6 +319,14 @@ pub fn event(metadata: Metadata, fields: Fields) -> Result<bool, Error> {
     send(Action::Event(metadata, fields))
 }
 
+pub fn create_span(metadata: Metadata, fields: Fields) -> Result<Span, Error> {
+    acquire().create_span(metadata, fields)
+}
+
+pub fn create_span_child_of(parent: Parent, metadata: Metadata, fields: Fields) -> Result<Span, Error> {
+    acquire().create_span_child_of(parent, metadata, fields)
+}
+
 pub fn new_span(span: Span, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
     send(Action::New(span, metadata, fields))
 }
@@ -320,7 +348,7 @@ pub fn set_global_default<S: Subscriber + Drop + 'static>(
 ) -> Result<(), SetGlobalDefaultError> {
     // A non-shareable subscriber must stay on the installing thread.
     if crate::thread::id() != 1 { return Err(SetGlobalDefaultError::WrongThread); }
-    if let Slot::Bound(_, _, _, _) = unsafe { (*local()).global } {
+    if let Slot::Bound(_, _, _, _, _) = unsafe { (*local()).global } {
         return Err(SetGlobalDefaultError::AlreadySet);
     }
     let size = mem::size_of::<Dispatch<S>>();

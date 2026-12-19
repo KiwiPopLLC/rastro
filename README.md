@@ -58,6 +58,10 @@ fn record() -> Result<bool, rastro::subscriber::Error> {
   sets both labels. By default the target is the calling module and the
   event name is `event <file>:<line>`. Explicit names and targets accept
   string literals or byte arrays by reference.
+* `rastro::info_span!("request", code = 201u16)` allocates an ID in
+  the current dispatcher. The result is `Ok(span)` on success and
+  `Ok(Span::none())` when disabled. Close a live span with
+  `span.try_close()` in the same dispatcher.
 * `rastro::info_span!(id, "request", code = 201u16)` registers an existing
   span ID. Call `dispatcher::try_close(id)` after use.
 * `rastro::fields!(ready = true, n = 4u32)` builds a reusable
@@ -82,7 +86,7 @@ The five level macros, from `error!` through `trace!`, and their
 `error_span!` through `trace_span!` counterparts skip payload evaluation
 when disabled. The general forms take a level explicitly, as in
 `rastro::span!(dispatch, id, Level::INFO, b"api", b"request", fields)`.
-The span argument is a `Span` value. Registration and event emission return
+The explicit ID argument is a `Span` value. Explicit registration and event emission return
 `Ok(true)` when recorded and `Ok(false)` when filtered.
 
 - Build `Fields::new()` and call `record(b"status", Value::U64(201))`.
@@ -615,6 +619,40 @@ Rastro builds fields at runtime. For a possible presence match,
 `Subscriber::event_enabled` and `Layer::event_enabled` callbacks receive
 the event and current scope before recording. A rejection returns
 `Ok(false)` without notifying observers.
+
+### Automatic span IDs
+
+Use the level macros or `rastro::span!(Level::INFO, "request")` with a
+literal span name. The active span becomes the parent. An explicit
+`parent: Parent::Root` starts an independent trace. Use
+`parent: Parent::Span(other)` for a live parent outside the current scope.
+Supply `target:` before `parent:` when setting both.
+
+```rattle
+use rastro::subscriber::Error;
+
+fn work() -> Result<bool, Error> {
+    rastro::info!(complete = true)
+}
+
+fn request() -> Result<bool, Error> {
+    let span = match rastro::info_span!("request", code = 201u16) {
+        Ok(s) => s, Err(e) => return Err(e),
+    };
+    let result = span.in_scope(work);
+    if let Err(e) = span.try_close() { return Err(e); }
+    match result { Ok(event) => event, Err(e) => Err(e) }
+}
+```
+
+Direct dispatches offer `create_span(metadata, fields)` and
+`create_span_child_of(parent, metadata, fields)`. Generated IDs start
+above the manual root ID of 1. They increase within each dispatcher,
+skip live trace and span IDs and never wrap. A child shares its parent's
+trace ID. The ninth concurrent registration returns `Error::Full`.
+Closing an active span or a span with children fails and leaves it live.
+Use handles only on the dispatcher that created them. Other dispatchers
+can assign the same numeric IDs. See [automatic span tests](tests/automatic.rt).
 
 ### Span methods on the default dispatch
 

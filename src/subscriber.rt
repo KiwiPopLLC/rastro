@@ -206,6 +206,7 @@ impl Dispatch<NoSubscriber> {
 pub struct Dispatch<S> {
     subscriber: S,
     max_level: LevelFilter,
+    last_id: u64,
     live: [Parent; 8],
     metadata: Scope,
     declarations: [crate::field::FieldSet; 8],
@@ -224,7 +225,7 @@ impl<S: Subscriber> Dispatch<S> {
             subscriber, max_level: LevelFilter::TRACE,
             declarations: [crate::field::FieldSet::new(&Fields::new()); 8],
             metadata: [Activity::Inactive; 8], scope: [Activity::Inactive; 8],
-            live: [Parent::Root; 8], stack: [Parent::Root; 8], depth: 0,
+            last_id: 1, live: [Parent::Root; 8], stack: [Parent::Root; 8], depth: 0,
         }
     }
 
@@ -278,6 +279,50 @@ impl<S: Subscriber> Dispatch<S> {
         if span.span_id == 0 || (span.span_id == 1) != (span.parent_id == 0) {
             return Err(Error::InvalidSpan);
         }
+        self.register(span, meta, fields)
+    }
+
+    /// Generate a dispatcher-local ID. Manual request roots keep ID 1.
+    /// Never reuse an automatic ID, even after closing its span.
+    pub fn create_span(&mut self, meta: Metadata, fields: Fields) -> Result<Span, Error> {
+        let parent = self.current_span();
+        self.create_span_child_of(parent, meta, fields)
+    }
+
+    pub fn create_span_child_of(&mut self, parent: Parent, meta: Metadata, fields: Fields) -> Result<Span, Error> {
+        if !self.span_enabled(&meta) || !self.subscriber.accepts_span(&meta, &fields, &self.scope) {
+            return Ok(Span::none());
+        }
+        if let Parent::Span(p) = parent {
+            if let Err(e) = self.find(p) { return Err(e); }
+        }
+        let mut id = self.last_id;
+        loop {
+            if id == 18446744073709551615 { return Err(Error::Full); }
+            id += 1;
+            let mut used = false;
+            let mut i = 0usize;
+            while i < 8 {
+                if let Parent::Span(s) = self.live[i] {
+                    // A new root also needs a fresh trace, including when
+                    // callers have supplied their own request identifiers.
+                    if s.span_id == id || s.trace_id == id { used = true; }
+                }
+                i += 1;
+            }
+            if !used { break; }
+        }
+        let span = match parent {
+            Parent::Root => Span { trace_id: id, span_id: id, parent_id: 0 },
+            Parent::Span(p) => Span { trace_id: p.trace_id, span_id: id, parent_id: p.span_id },
+        };
+        match self.register(span, meta, fields) {
+            Ok(_) => { self.last_id = id; Ok(span) }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn register(&mut self, span: Span, meta: Metadata, fields: Fields) -> Result<bool, Error> {
         let mut vacant = 8usize;
         let mut parent = span.parent_id == 0;
         let mut i = 0usize;

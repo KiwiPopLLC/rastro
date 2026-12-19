@@ -42,9 +42,15 @@ compact, pretty and JSON settings. File paths were normalized between
 Rust and Rattle. Names, targets, module paths, lines and formatted
 output matched.
 
+[Automatic span IDs](tests/automatic.rt) cover implicit and explicit
+parents, disabled spans, capacity recovery and mixing generated IDs
+with manual roots. Compared nested spans and events against tracing
+with full lifecycle output in 64 formatter configurations. All 1,208
+output lines matched after normalizing the source filename.
+
 ## Remaining differences
 
-* Callers supply span IDs and explicitly close live spans. Copying a span
+* IDs are local to a dispatcher. Callers explicitly close live spans. Copying a span
   handle does not extend its lifetime. The dispatcher tracks eight live
   spans and eight nested entries. Fields and metadata have fixed storage.
 * Patterns support a bounded ASCII subset. Unicode property classes,

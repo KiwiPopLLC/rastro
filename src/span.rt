@@ -33,6 +33,13 @@ impl Span {
         if self.is_disabled() { Span::current() } else { self }
     }
 
+    /// Release a span through the active default. Closing a disabled span
+    /// is a no-op. Copies of this handle do not extend registration.
+    pub fn try_close(self) -> Result<bool, Error> {
+        if self.is_disabled() { return Ok(false); }
+        crate::dispatcher::try_close(self)
+    }
+
     pub fn in_scope<T: Drop>(&self, f: fn() -> T) -> Result<T, Error> {
         if self.is_disabled() { return Ok(f()); }
         match crate::dispatcher::enter(*self) {
