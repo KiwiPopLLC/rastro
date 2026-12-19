@@ -284,3 +284,65 @@ pub(super) fn matches(expected: f64, actual: f64) -> bool {
     let delta = (actual - expected).to_bits() & (SIGN - 1);
     delta < (971u64 << 52)
 }
+
+// Fixed precision rounds the exact binary value, including an f32 widened
+// losslessly to f64. Rounding a shortest decimal representation can change
+// which side of a half-way boundary the original value lies on.
+pub(super) fn fixed(value: f64, places: usize) -> Result<Text, Error> {
+    let bits = value.to_bits();
+    let negative = bits & SIGN != 0;
+    let magnitude = bits & (SIGN - 1);
+    if magnitude >= INFINITY { return modified(value, false, false); }
+    if places > 46 { return Err(Error::TextTooLong); }
+    let field = (magnitude >> 52) as i32;
+    let unit = 1u64 << 52;
+    let mut m = magnitude & (unit - 1);
+    let mut exp = -1074i32;
+    if field != 0 { m += unit; exp = field - 1075; }
+    let mut a = Big::new(m);
+    let mut b = Big::new(1);
+    if exp >= 0 { a.shift(exp); } else { b.shift(-exp); }
+    // Normalize to one integer digit, leaving subunit values below one.
+    // The denominator stays below 2^1075 and each remainder below 10b.
+    let mut whole = 1usize;
+    loop {
+        let mut ten = b.copy();
+        ten.mul_add(10, 0);
+        if a.cmp(&ten) < 0 { break; }
+        if whole == 48 { return Err(Error::TextTooLong); }
+        b = ten;
+        whole += 1;
+    }
+    let mut buf = [0u8; 48];
+    let start = if negative { 1usize } else { 0usize };
+    let len = start + whole + places + if places == 0 { 0usize } else { 1usize };
+    if len > 48 { return Err(Error::TextTooLong); }
+    if negative { buf[0] = b'-'; }
+    let mut i = start;
+    while i < len {
+        if i == start + whole { buf[i] = b'.'; i += 1; }
+        buf[i] = b'0';
+        while a.cmp(&b) >= 0 {
+            a.subtract(&b);
+            buf[i] += 1;
+        }
+        i += 1;
+        if i < len { a.mul_add(10, 0); }
+    }
+    a.mul_add(2, 0);
+    let half = a.cmp(&b);
+    if half > 0 || (half == 0 && buf[len - 1] & 1 == 1) {
+        while i > start {
+            i -= 1;
+            if buf[i] == b'.' { continue; }
+            if buf[i] < b'9' { buf[i] += 1; return Text::from_prefix(&buf, len); }
+            buf[i] = b'0';
+        }
+        if len == 48 { return Err(Error::TextTooLong); }
+        i = len;
+        while i > start { buf[i] = buf[i - 1]; i -= 1; }
+        buf[start] = b'1';
+        return Text::from_prefix(&buf, len + 1);
+    }
+    Text::from_prefix(&buf, len)
+}

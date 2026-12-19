@@ -1,0 +1,105 @@
+//! Static format options for a single message argument.
+use super::{Text, FieldValue, Error, Value};
+
+#[derive(Copy, Drop)]
+pub enum FormatStyle { Text, Boolean, Integer, Float, Bytes }
+
+#[derive(Copy, Drop)]
+pub(super) struct Format {
+    fill: u8,
+    align: u8,
+    plus: bool,
+    zero: bool,
+    width: usize,
+    precision: usize,
+    debug: bool,
+}
+
+fn alignment(b: u8) -> bool { b == b'<' || b == b'>' || b == b'^' }
+
+impl Format {
+    pub(super) fn new() -> Self {
+        Self { fill: 32, align: 0, plus: false, zero: false, width: 0, precision: 49, debug: false }
+    }
+
+    pub(super) fn parse(&mut self, pattern: &str, at: &mut usize) -> Result<(), Error> {
+        let input = pattern.as_bytes();
+        let len = pattern.len();
+        if *at + 1 < len && input[*at] != b'}' && input[*at] != b'{' && alignment(input[*at + 1]) {
+            self.fill = input[*at];
+            if self.fill >= 128 { return Err(Error::Rejected); }
+            *at += 1;
+        }
+        if *at < len && alignment(input[*at]) { self.align = input[*at]; *at += 1; }
+        if *at < len && input[*at] == b'+' { self.plus = true; *at += 1; }
+        if *at < len && input[*at] == b'0' { self.zero = true; *at += 1; }
+        while *at < len && input[*at] >= b'0' && input[*at] <= b'9' {
+            self.width = self.width * 10 + (input[*at] - b'0') as usize;
+            if self.width > 48 { return Err(Error::TextTooLong); }
+            *at += 1;
+        }
+        if *at < len && input[*at] == b'.' {
+            *at += 1;
+            if *at == len || input[*at] < b'0' || input[*at] > b'9' { return Err(Error::Rejected); }
+            self.precision = 0;
+            while *at < len && input[*at] >= b'0' && input[*at] <= b'9' {
+                self.precision = self.precision * 10 + (input[*at] - b'0') as usize;
+                if self.precision > 48 { return Err(Error::Rejected); }
+                *at += 1;
+            }
+        }
+        if *at < len && input[*at] == b'?' { self.debug = true; *at += 1; }
+        Ok(())
+    }
+
+    pub(super) fn render<T: FieldValue>(&self, arg: &T) -> Result<Text, Error> {
+        let style = arg.format_style();
+        let result = match style {
+            FormatStyle::Float => if self.precision != 49 {
+                match arg.field_value() {
+                    Ok(Value::F64(v)) => crate::float::fixed(v, self.precision),
+                    Err(e) => Err(e), _ => Err(Error::Rejected),
+                }
+            } else { arg.formatted(self.debug) },
+            _ => arg.formatted(self.debug),
+        };
+        let mut part = match result { Ok(t) => t, Err(e) => return Err(e) };
+        if self.width == 0 && !self.plus && self.precision == 49 { return Ok(part); }
+        let numeric = match style {
+            FormatStyle::Text => if self.debug { return Ok(part); } else { false },
+            FormatStyle::Boolean => false,
+            FormatStyle::Bytes => return Err(Error::Rejected),
+            FormatStyle::Integer => true,
+            FormatStyle::Float => true,
+        };
+        // Rust measures text in Unicode scalar values. Only cut before
+        // a leading byte so the suffix never starts inside a scalar.
+        let mut chars = 0usize;
+        let mut i = 0usize;
+        while i < part.len {
+            if part.bytes[i] & 192 != 128 {
+                if !numeric && chars == self.precision { part.len = i; break; }
+                chars += 1;
+            }
+            i += 1;
+        }
+        let minus = numeric && part.len != 0 && part.bytes[0] == b'-';
+        let plus = numeric && self.plus && !minus && !part.is(b"NaN");
+        if plus { chars += 1; }
+        let pad = if chars < self.width { self.width - chars } else { 0usize };
+        let zero = numeric && self.zero;
+        let before = if zero || self.align == b'>' || (self.align == 0 && numeric) { pad }
+            else if self.align == b'^' { pad / 2 } else { 0usize };
+        let mut out = Text { bytes: [0u8; 48], len: 0 };
+        if zero && minus { out.append(b'-'); }
+        if zero && plus { out.append(b'+'); }
+        i = 0;
+        while i < before { out.append(if zero { b'0' } else { self.fill }); i += 1; }
+        if !zero && plus { out.append(b'+'); }
+        i = if zero && minus { 1 } else { 0 };
+        while i < part.len { out.append(part.bytes[i]); i += 1; }
+        i = before;
+        while i < pad { out.append(self.fill); i += 1; }
+        if out.len > 48 { Err(Error::TextTooLong) } else { Ok(out) }
+    }
+}

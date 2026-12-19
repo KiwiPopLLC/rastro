@@ -1,5 +1,8 @@
 //! Owned values let a subscriber retain a record after the emitting task exits.
 use crate::subscriber::Error;
+mod format;
+pub use format::FormatStyle;
+use format::Format;
 
 #[derive(Copy, Drop)]
 pub struct Text {
@@ -313,6 +316,7 @@ impl Text {
 /// retained by Fields::record. Custom conversions can reject a value.
 pub trait FieldValue {
     fn field_value(&self) -> Result<Value, Error>;
+    fn format_style(&self) -> FormatStyle { FormatStyle::Text }
 
     fn formatted(&self, debug: bool) -> Result<Text, Error> {
         match self.field_value() {
@@ -323,6 +327,14 @@ pub trait FieldValue {
 }
 
 impl FieldValue for Value {
+    fn format_style(&self) -> FormatStyle {
+        match self {
+            Value::Bool(_) => FormatStyle::Boolean, Value::Bytes(_) => FormatStyle::Bytes,
+            Value::F64(_) => FormatStyle::Float,
+            Value::U64(_) | Value::U128(_) | Value::Signed(_) | Value::I128(_) => FormatStyle::Integer,
+            _ => FormatStyle::Text,
+        }
+    }
     fn field_value(&self) -> Result<Value, Error> { Ok(*self) }
 }
 impl FieldValue for Text {
@@ -334,17 +346,20 @@ impl<'a> FieldValue for &'a str {
     }
 }
 impl<'a, const N: usize> FieldValue for &'a [u8; N] {
+    fn format_style(&self) -> FormatStyle { FormatStyle::Bytes }
     fn field_value(&self) -> Result<Value, Error> {
         match Text::new(*self) { Ok(v) => Ok(Value::Bytes(v)), Err(e) => Err(e) }
     }
 }
 impl FieldValue for bool {
+    fn format_style(&self) -> FormatStyle { FormatStyle::Boolean }
     fn field_value(&self) -> Result<Value, Error> { Ok(Value::Bool(*self)) }
 }
 
 macro_rules! numbers {
     ($variant:ident, $out:ty, $($ty:ty),+) => {
         $(impl FieldValue for $ty {
+            fn format_style(&self) -> FormatStyle { FormatStyle::Integer }
             fn field_value(&self) -> Result<Value, Error> { Ok(Value::$variant(*self as $out)) }
         })+
     };
@@ -353,8 +368,12 @@ numbers!(U64, u64, u8, u16, u32, u64, usize);
 numbers!(Signed, isize, i8, i16, i32, i64, isize);
 numbers!(I128, i128, i128);
 numbers!(U128, u128, u128);
-numbers!(F64, f64, f64);
+impl FieldValue for f64 {
+    fn format_style(&self) -> FormatStyle { FormatStyle::Float }
+    fn field_value(&self) -> Result<Value, Error> { Ok(Value::F64(*self)) }
+}
 impl FieldValue for f32 {
+    fn format_style(&self) -> FormatStyle { FormatStyle::Float }
     fn field_value(&self) -> Result<Value, Error> { Ok(Value::from_f32(*self)) }
     fn formatted(&self, debug: bool) -> Result<Text, Error> { crate::float::modified(*self as f64, true, debug) }
 }
@@ -496,18 +515,35 @@ fn signed_text(n: i128) -> Result<Text, Error> {
     else { Ok(Text::wide(n as u128, false)) }
 }
 
-/// Sequential formatting for tracing's trailing message. The output uses
+#[derive(Copy, Drop)]
+struct Placeholder {
+    index: usize,
+    name_at: usize,
+    name_len: usize,
+    offset: usize,
+    format: Format,
+    filled: bool,
+}
+
+/// Formatting for tracing's trailing message. The output uses
 /// the same bound as an ordinary field and never exposes a partial value.
 #[derive(Drop)]
 pub struct Message<'a> {
     pattern: &'a str,
     at: usize,
     text: Text,
+    slots: [Placeholder; 48],
+    count: usize,
+    next_arg: usize,
+    named: bool,
+    failed: bool,
 }
 
 impl<'a> Message<'a> {
     pub fn new(pattern: &'a str) -> Self {
-        Message { pattern, at: 0, text: Text { bytes: [0u8; 48], len: 0 } }
+        let empty = Placeholder { index: 0, name_at: 0, name_len: 0, offset: 0, format: Format::new(), filled: false };
+        Message { pattern, at: 0, text: Text { bytes: [0u8; 48], len: 0 },
+            slots: [empty; 48], count: 0, next_arg: 0, named: false, failed: false }
     }
 
     // true means a placeholder follows. Leave the cursor after its opening brace.
@@ -527,26 +563,123 @@ impl<'a> Message<'a> {
         Ok(false)
     }
 
-    pub fn argument<T: FieldValue>(&mut self, arg: &T) -> Result<(), Error> {
-        match self.literal() { Ok(true) => {}, Ok(false) => return Err(Error::Rejected), Err(e) => return Err(e) }
+    // Copy literal bytes once. Each slot records a byte boundary in the
+    // output. Explicit argument positions leave the implicit cursor alone.
+    fn parse(&mut self) -> Result<(), Error> {
         let input = self.pattern.as_bytes();
         let len = self.pattern.len();
-        let mut debug = false;
-        if self.at < len && input[self.at] == b':' {
+        let mut implicit = 0usize;
+        loop {
+            match self.literal() { Ok(true) => {}, Ok(false) => return Ok(()), Err(e) => return Err(e) }
+            if self.count == 48 { return Err(Error::Full); }
+            if self.at == len { return Err(Error::Rejected); }
+            let start = self.at;
+            let mut index = 0usize;
+            let mut name_len = 0usize;
+            if input[start] >= b'0' && input[start] <= b'9' {
+                while self.at < len && input[self.at] >= b'0' && input[self.at] <= b'9' {
+                    index = index * 10 + (input[self.at] - b'0') as usize;
+                    if index >= 48 { return Err(Error::Missing); }
+                    self.at += 1;
+                }
+            } else if input[start] == b'}' || input[start] == b':' {
+                index = implicit;
+                implicit += 1;
+            } else {
+                while self.at < len {
+                    let b = input[self.at];
+                    if !(b == b'_' || (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+                        || (b >= b'0' && b <= b'9')) { break; }
+                    self.at += 1;
+                }
+                name_len = self.at - start;
+                if name_len == 0 { return Err(Error::Rejected); }
+            }
+            let mut format = Format::new();
+            if self.at < len && input[self.at] == b':' {
+                self.at += 1;
+                if let Err(e) = format.parse(self.pattern, &mut self.at) { return Err(e); }
+            }
+            if self.at == len || input[self.at] != b'}' { return Err(Error::Rejected); }
             self.at += 1;
-            if self.at < len && input[self.at] == b'?' { debug = true; self.at += 1; }
+            self.slots[self.count] = Placeholder { index, name_at: start, name_len, offset: self.text.len,
+                format, filled: false };
+            self.count += 1;
         }
-        if self.at == len || input[self.at] != b'}' { return Err(Error::Rejected); }
-        self.at += 1;
-        let part = match arg.formatted(debug) { Ok(t) => t, Err(e) => return Err(e) };
-        if part.len > 48 - self.text.len { return Err(Error::TextTooLong); }
+    }
+
+    fn matches(&self, slot: &Placeholder, name: &str) -> bool {
+        if slot.name_len != name.len() { return false; }
+        if slot.name_len == 0 { return slot.index == self.next_arg; }
         let mut i = 0usize;
-        while i < part.len { self.text.append(part.bytes[i]); i += 1; }
+        while i < slot.name_len {
+            if self.pattern.as_bytes()[slot.name_at + i] != name.as_bytes()[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    fn place<T: FieldValue>(&mut self, name: &str, arg: &T) -> Result<(), Error> {
+        // A failing repeated argument can already have moved a suffix.
+        // Never reuse those offsets or publish a partially filled message.
+        if self.failed { return Err(Error::Rejected); }
+        self.failed = true;
+        if self.at == 0 {
+            if let Err(e) = self.parse() { return Err(e); }
+        }
+        let mut found = false;
+        let mut i = 0usize;
+        let mut shift = 0usize;
+        while i < self.count {
+            self.slots[i].offset += shift;
+            let slot = self.slots[i];
+            if self.matches(&slot, name) {
+                if slot.filled { return Err(Error::Duplicate); }
+                let part = match slot.format.render(arg) { Ok(t) => t, Err(e) => return Err(e) };
+                if part.len > 48 - self.text.len { return Err(Error::TextTooLong); }
+                // Move the suffix backwards to handle adjacent or repeated slots.
+                let mut j = self.text.len;
+                while j > slot.offset {
+                    j -= 1;
+                    self.text.bytes[j + part.len] = self.text.bytes[j];
+                }
+                j = 0;
+                while j < part.len { self.text.bytes[slot.offset + j] = part.bytes[j]; j += 1; }
+                self.text.len += part.len;
+                shift += part.len;
+                self.slots[i].filled = true;
+                found = true;
+            }
+            i += 1;
+        }
+        if !found { return Err(Error::Rejected); }
+        self.failed = false;
         Ok(())
     }
 
+    pub fn argument<T: FieldValue>(&mut self, arg: &T) -> Result<(), Error> {
+        if self.named { return Err(Error::Rejected); }
+        if let Err(e) = self.place("", arg) { return Err(e); }
+        self.next_arg += 1;
+        Ok(())
+    }
+
+    pub fn named_argument<T: FieldValue>(&mut self, name: &str, arg: &T) -> Result<(), Error> {
+        if name.len() == 0 { return Err(Error::EmptyName); }
+        self.named = true;
+        self.place(name, arg)
+    }
+
     pub fn finish(&mut self, rest: &Fields) -> Result<Fields, Error> {
-        match self.literal() { Ok(false) => {}, Ok(true) => return Err(Error::Missing), Err(e) => return Err(e) }
+        if self.failed { return Err(Error::Rejected); }
+        if self.at == 0 {
+            if let Err(e) = self.parse() { self.failed = true; return Err(e); }
+        }
+        let mut i = 0usize;
+        while i < self.count {
+            if !self.slots[i].filled { return Err(Error::Missing); }
+            i += 1;
+        }
         let mut fields = Fields::new();
         if let Err(e) = fields.record(b"message", Value::Debug(self.text)) { return Err(e); }
         match fields.merge(rest) { Ok(()) => Ok(fields), Err(e) => Err(e) }

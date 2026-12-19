@@ -68,6 +68,14 @@ labels, trailing commas and mixed fields. Ravel JSON decoded the 192
 JSON lines and the documentation example. Local tests also check
 filtered expressions, overflow, argument order and syntax failures.
 
+[Indexed and named message tests](tests/modifiers.rt) cover repeated
+arguments, out-of-order references, escaped braces and argument evaluation
+order. Compared 1,808 indexed and named output lines and 7,392 padding
+and alignment lines against tracing and tracing-subscriber after source
+path normalization. Ravel JSON decoded all 1,664 JSON records from those
+comparisons. Another 30,000 binary32 and binary64 fixed-precision
+renderings matched Rust or reported overflow for results above 48 bytes.
+
 ## Remaining differences
 
 * IDs are local to a dispatcher. Callers explicitly close live spans. Copying a span
@@ -78,9 +86,10 @@ filtered expressions, overflow, argument order and syntax failures.
   syntax are outside that subset. Debug comparisons cover common string
   escapes. Arbitrary byte-array debug matching is unavailable.
 * Macro fields use identifier keys. Debug and Display support
-  `FieldValue` types. Messages use sequential placeholders and fit 48
-  bytes. Named captures, indexed arguments, padding and precision are
-  unavailable. Format errors are reported at runtime. Nonprinting
+  `FieldValue` types. Messages fit 48 bytes and 48 placeholders. Named arguments
+  are explicit ASCII identifiers. Implicit captures, dynamic widths,
+  non-ASCII fill, radix and exponent formatting are unavailable.
+  Width and precision on byte arrays are unsupported. Format errors are reported at runtime. Nonprinting
   Unicode escaping can differ. Byte arrays
   use the decimal Debug representation for either modifier.
   File and module metadata exceeding 48 bytes is omitted. Oversized

@@ -91,6 +91,32 @@ shares syntax with `info!(target, name, fields)`.
 See [compiled macro examples](tests/callsites.rt) and
 [message tests](tests/modifiers.rt).
 
+### Indexed and named message arguments
+
+```rattle
+fn summary() -> Result<bool, rastro::subscriber::Error> {
+    rastro::info!(jobs = 7u32, "{name} {0:04} cost={1:.2} id={0}",
+        12u32, 1.25f64, name = "worker")
+}
+```
+
+This records `jobs` separately and renders the message
+`worker 0012 cost=1.25 id=12`. Each argument expression runs once.
+Explicit indexes start at zero and leave the next `{}` position
+unchanged. Put positional arguments before named arguments. Pass each
+named value explicitly. A missing argument returns `Missing`, a duplicate
+name returns `Duplicate` and an unused argument returns `Rejected`.
+
+Use `<`, `>` or `^` for alignment with an optional ASCII fill character.
+For example, `{tag:*^8}` centers a label and `{:+06}` prints a number with
+a sign and leading zeros. String widths and precision count Unicode
+scalar values. Floating-point precision uses fixed notation with
+ties rounded to the even digit. The width and precision must be literal
+numbers up to 48. The entire formatted message must still fit 48 bytes.
+For example, an accented letter can fit one column in a field while
+requiring two bytes in the output. Source strings must also fit before
+truncation. A pattern accepts up to 48 placeholders.
+
 ### Debug and display fields
 
 Use `?` for Debug and `%` for Display. A final literal becomes the
