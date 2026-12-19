@@ -224,3 +224,5 @@ rattle build --unproved --crate-name app --output ./test-app \
 
 A successful test exits with zero. This build skips proofs. Use trusted
 local fixtures only.
+
+Override `Visit::record_bool`, `record_i64`, `record_u64` or `record_str` to inspect typed fields in insertion order. Each defaults to `record`, so visitors can specialize just the values they need.

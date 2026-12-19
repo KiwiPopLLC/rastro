@@ -52,6 +52,10 @@ pub struct Field { pub name: Text, pub value: Value }
 
 pub trait Visit {
     fn record(&mut self, field: &Field);
+    fn record_bool(&mut self, field: &Field, value: bool) { self.record(field); }
+    fn record_i64(&mut self, field: &Field, value: i64) { self.record(field); }
+    fn record_u64(&mut self, field: &Field, value: u64) { self.record(field); }
+    fn record_str(&mut self, field: &Field, value: &Text) { self.record(field); }
 }
 
 #[derive(Copy, Drop)]
@@ -101,7 +105,14 @@ impl Fields {
     pub fn visit<V: Visit>(&self, visitor: &mut V) {
         let mut i = 0usize;
         while i < self.len {
-            if let Slot::Set(f) = &self.slots[i] { visitor.record(f); }
+            if let Slot::Set(f) = &self.slots[i] {
+                match f.value {
+                    Value::Bool(v) => visitor.record_bool(f, v),
+                    Value::Signed(v) => visitor.record_i64(f, v as i64),
+                    Value::U64(v) => visitor.record_u64(f, v),
+                    Value::Text(v) => visitor.record_str(f, &v),
+                }
+            }
             i += 1;
         }
     }

@@ -22,7 +22,20 @@ fn payload(calls: &mut usize) -> Fields {
     Fields::new()
 }
 
+#[derive(Drop)]
+struct Sum { total: u64 }
+impl Visit for Sum {
+    fn record(&mut self, field: &Field) { self.total += 1; }
+    fn record_u64(&mut self, field: &Field, value: u64) { self.total += value; }
+}
+
 fn filters() -> u8 {
+    let mut sum = Sum { total: 0 };
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"items", Value::U64(13)) { return 220; }
+    if let Err(_) = fields.record(b"ok", Value::Bool(true)) { return 221; }
+    fields.visit(&mut sum);
+    if sum.total != 14 { return 222; }
     let mut dispatch = Dispatch::new(Count { count: 0 }).with_max_level(LevelFilter::INFO);
     let mut attempts = 0usize;
     match rastro::info!(dispatch, b"api", b"request", payload(&mut attempts)) {
