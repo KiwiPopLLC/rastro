@@ -58,22 +58,36 @@ impl FmtSpan {
     }
 }
 
+#[derive(Copy, Drop)]
+enum Context { Empty, Live(Span, Text, Fields) }
+
 #[derive(Drop)]
 pub struct Subscriber<W> {
     writer: W,
     json: bool,
     target: bool,
+    show_level: bool,
+    flatten: bool,
+    current: bool,
+    list: bool,
+    contexts: [Context; 8],
     spans: FmtSpan,
     level: LevelFilter,
 }
 
 impl<W: Writer> Subscriber<W> {
     pub fn new(writer: W) -> Subscriber<W> {
-        Subscriber { writer, json: false, target: true, spans: FmtSpan::NONE, level: LevelFilter::TRACE }
+        Subscriber { writer, json: false, target: true, show_level: true,
+            flatten: false, current: false, list: false, contexts: [Context::Empty; 8],
+            spans: FmtSpan::NONE, level: LevelFilter::TRACE }
     }
 
     pub fn json(mut self) -> Subscriber<W> { self.json = true; self }
     pub fn compact(mut self) -> Subscriber<W> { self.json = false; self }
+    pub fn with_level(mut self, yes: bool) -> Subscriber<W> { self.show_level = yes; self }
+    pub fn flatten_event(mut self, yes: bool) -> Subscriber<W> { self.flatten = yes; self }
+    pub fn with_current_span(mut self, yes: bool) -> Subscriber<W> { self.current = yes; self }
+    pub fn with_span_list(mut self, yes: bool) -> Subscriber<W> { self.list = yes; self }
     pub fn with_target(mut self, yes: bool) -> Subscriber<W> { self.target = yes; self }
     pub fn with_max_level(mut self, level: LevelFilter) -> Subscriber<W> { self.level = level; self }
     pub fn with_span_events(mut self, spans: FmtSpan) -> Subscriber<W> { self.spans = spans; self }
@@ -86,14 +100,92 @@ impl<W: Writer> crate::subscriber::Subscriber for Subscriber<W> {
     fn enabled(&self, meta: &Metadata) -> bool { self.level.enabled(meta.level) }
 
     fn record(&mut self, note: Notification) -> Result<(), Error> {
-        if !self.spans.includes(&note) { return Ok(()); }
+        // Stage one slot so a failed line write leaves the live span unchanged.
+        let update = if self.json && (self.current || self.list) {
+            match self.pending(&note) { Ok(v) => v, Err(e) => return Err(e) }
+        } else { (8usize, Context::Empty) };
+        if self.spans.includes(&note) {
+            if let Err(e) = self.write_line(&note) { return Err(e); }
+        }
+        if update.0 < 8 { self.contexts[update.0] = update.1; }
+        Ok(())
+    }
+}
+
+impl<W: Writer> Subscriber<W> {
+    fn find(&self, trace: u64, id: u64) -> usize {
+        let mut i = 0usize;
+        while i < 8 {
+            if let Context::Live(s, _, _) = self.contexts[i] {
+                if s.trace_id == trace && s.span_id == id { return i; }
+            }
+            i += 1;
+        }
+        8
+    }
+
+    fn pending(&self, note: &Notification) -> Result<(usize, Context), Error> {
+        match note {
+            Notification::NewSpan(span, meta, fields) => {
+                let mut i = 0usize;
+                while i < 8 {
+                    if let Context::Empty = self.contexts[i] {
+                        return Ok((i, Context::Live(*span, meta.name, *fields)));
+                    }
+                    i += 1;
+                }
+                Err(Error::Full)
+            }
+            Notification::Record(span, fields) => {
+                let i = self.find(span.trace_id, span.span_id);
+                if i == 8 { return Err(Error::InvalidSpan); }
+                if let Context::Live(s, name, old) = self.contexts[i] {
+                    let mut merged = old;
+                    if let Err(e) = merged.merge(fields) { return Err(e); }
+                    return Ok((i, Context::Live(s, name, merged)));
+                }
+                Err(Error::InvalidSpan)
+            }
+            Notification::Close(span) => Ok((self.find(span.trace_id, span.span_id), Context::Empty)),
+            _ => Ok((8, Context::Empty)),
+        }
+    }
+
+    fn scope(&self, line: &mut Line, span: &Span) {
+        let mut path = [0usize; 8];
+        let mut n = 0usize;
+        let mut id = span.span_id;
+        while id != 0 && n < 8 {
+            let i = self.find(span.trace_id, id);
+            if i == 8 { break; }
+            path[n] = i;
+            n += 1;
+            if let Context::Live(s, _, _) = self.contexts[i] { id = s.parent_id; }
+        }
+        if self.current && n > 0 {
+            line.key(b"span");
+            line.context(&self.contexts[path[0]]);
+        }
+        if self.list && n > 0 {
+            line.key(b"spans");
+            line.byte(b'[');
+            while n > 0 {
+                n -= 1;
+                line.context(&self.contexts[path[n]]);
+                if n > 0 { line.byte(b','); }
+            }
+            line.byte(b']');
+        }
+    }
+
+    fn write_line(&mut self, note: &Notification) -> Result<(), Error> {
         let mut line = Line {
             storage: Buffer::<8192>::new(), full: false, json: self.json, first: true,
         };
-        match &note {
+        match note {
             Notification::NewSpan(span, meta, fields) => {
                 line.begin(b"new");
-                line.metadata(meta, self.target);
+                line.metadata(meta, self.target, self.show_level);
                 line.span(span);
                 line.fields(fields);
             },
@@ -113,9 +205,15 @@ impl<W: Writer> crate::subscriber::Subscriber for Subscriber<W> {
             Notification::Close(span) => { line.begin(b"close"); line.span(span); },
             Notification::Event(event) => {
                 line.begin(b"event");
-                line.metadata(&event.metadata, self.target);
+                line.metadata(&event.metadata, self.target, self.show_level);
                 if let Parent::Span(span) = &event.parent { line.span(span); }
-                line.fields(&event.fields);
+                if self.json && self.flatten {
+                    line.first = false;
+                    event.fields.visit(&mut line);
+                } else { line.fields(&event.fields); }
+                if self.json && (self.current || self.list) {
+                    if let Parent::Span(span) = &event.parent { self.scope(&mut line, span); }
+                }
             },
         }
         if self.json { line.byte(b'}'); }
@@ -222,7 +320,19 @@ impl Line {
         self.number(b"parent_id", span.parent_id);
     }
 
-    fn metadata(&mut self, meta: &Metadata, target: bool) {
+    fn context(&mut self, ctx: &Context) {
+        if let Context::Live(_, name, fields) = ctx {
+            self.byte(b'{');
+            self.first = true;
+            fields.visit(self);
+            if !self.first { self.byte(b','); }
+            self.raw(b"\"name\":");
+            self.quoted(name);
+            self.byte(b'}');
+        }
+    }
+
+    fn level(&mut self, meta: &Metadata) {
         self.key(b"level");
         if self.json { self.byte(b'"'); }
         if meta.level.equals(Level::ERROR) { self.raw(b"ERROR"); }
@@ -231,6 +341,10 @@ impl Line {
         else if meta.level.equals(Level::DEBUG) { self.raw(b"DEBUG"); }
         else { self.raw(b"TRACE"); }
         if self.json { self.byte(b'"'); }
+    }
+
+    fn metadata(&mut self, meta: &Metadata, target: bool, show_level: bool) {
+        if show_level { self.level(meta); }
         if target { self.key(b"target"); self.quoted(&meta.target); }
         self.key(b"name");
         self.quoted(&meta.name);

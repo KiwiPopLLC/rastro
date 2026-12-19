@@ -241,3 +241,20 @@ existing rules, so `api` matches both `api::db` and `apix`. Use
 wrapped sink. `default_level` returns `None` until a default is set.
 `iter` lists explicit prefixes by descending length, then descending
 lexical order, and omits the default.
+
+### JSON event and span options
+
+- `with_level(false)` hides the severity label in compact and JSON
+  output without changing the filter.
+- `flatten_event(true)` places event fields at the top level of a JSON
+  line. Avoid field names that duplicate metadata keys.
+- `with_current_span(true)` adds a `span` object. `with_span_list(true)`
+  adds a `spans` array from the root through the event's parent. Each
+  object contains the latest recorded fields followed by the span name.
+  A root event omits both keys. Span records merge even when lifecycle
+  output is disabled. Exceeding six distinct fields returns `Error::Full`
+  and preserves the previous fields.
+
+Rastro keeps these span objects opt-in for compatibility. It retains
+`kind`, event `name` and the numeric trace and span IDs. JSON field order
+follows insertion order and the formatter does not add timestamps.

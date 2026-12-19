@@ -83,9 +83,52 @@ fn failed_exit() -> u8 {
 }
 
 pub fn run() -> u8 {
+    let scope = contexts();
+    if scope != 0 { return scope; }
     let line = json();
     if line != 0 { return line; }
     let stack = guards();
     if stack != 0 { return stack; }
     failed_exit()
+}
+
+fn contexts() -> u8 {
+    let sink = Subscriber::new(Buffer::<512>::new()).json().with_target(false)
+        .with_level(false).flatten_event(true).with_current_span(true).with_span_list(true);
+    let mut d = Dispatch::new(sink);
+    let root = Span::request(5);
+    let child = match root.child(2) { Ok(s) => s, _ => return 190 };
+    let mut request = Fields::new();
+    if let Err(_) = request.record(b"id", Value::U64(12)) { return 191; }
+    if let Err(_) = rastro::info_span!(d, root, b"api", b"req", request) { return 192; }
+    let mut query = Fields::new();
+    let cities = match Text::new(b"cities") { Ok(t) => t, _ => return 193 };
+    if let Err(_) = query.record(b"table", Value::Text(cities)) { return 194; }
+    if let Err(_) = query.record(b"rows", Value::U64(0)) { return 195; }
+    if let Err(_) = rastro::info_span!(d, child, b"api", b"db", query) { return 196; }
+    let mut updated = Fields::new();
+    if let Err(_) = updated.record(b"rows", Value::U64(3)) { return 197; }
+    if let Err(_) = d.record(child, updated) { return 198; }
+    let mut excess = Fields::new();
+    if let Err(_) = excess.record(b"rows", Value::U64(100)) { return 199; }
+    if let Err(_) = excess.record(b"a", Value::Bool(true)) { return 200; }
+    if let Err(_) = excess.record(b"b", Value::Bool(true)) { return 201; }
+    if let Err(_) = excess.record(b"c", Value::Bool(true)) { return 202; }
+    if let Err(_) = excess.record(b"d", Value::Bool(true)) { return 203; }
+    if let Err(_) = excess.record(b"e", Value::Bool(true)) { return 204; }
+    match d.record(child, excess) { Err(Error::Full) => {}, _ => return 205 }
+    {
+        let mut guard = match child.entered(&mut d) { Ok(g) => g, _ => return 206 };
+        let mut event = Fields::new();
+        if let Err(_) = event.record(b"ok", Value::Bool(true)) { return 207; }
+        if let Err(_) = rastro::info!(guard, b"api", b"done", event) { return 208; }
+    }
+    let expected = b"{\"kind\":\"event\",\"name\":\"done\",\"trace_id\":5,\"span_id\":2,\"parent_id\":1,\"ok\":true,\"span\":{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"},\"spans\":[{\"id\":12,\"name\":\"req\"},{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"}]}\n";
+    if !equal(d.subscriber().writer(), expected) { return 209; }
+    if let Err(_) = d.try_close(child) { return 210; }
+    if let Err(_) = d.try_close(root) { return 211; }
+    d.subscriber_mut().writer_mut().clear();
+    if let Err(_) = rastro::info!(d, b"api", b"root", Fields::new()) { return 212; }
+    if !equal(d.subscriber().writer(), b"{\"kind\":\"event\",\"name\":\"root\"}\n") { return 213; }
+    0
 }

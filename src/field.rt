@@ -78,10 +78,25 @@ impl Fields {
     pub fn record<const N: usize>(&mut self, key: &[u8; N], value: Value) -> Result<(), Error> {
         if N == 0 { return Err(Error::EmptyName); }
         let name = match Text::new(key) { Ok(n) => n, Err(e) => return Err(e) };
+        self.put(name, value)
+    }
+
+    pub(crate) fn merge(&mut self, other: &Fields) -> Result<(), Error> {
+        let mut i = 0usize;
+        while i < other.len {
+            if let Slot::Set(f) = other.slots[i] {
+                if let Err(e) = self.put(f.name, f.value) { return Err(e); }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, name: Text, value: Value) -> Result<(), Error> {
         let mut i = 0usize;
         while i < self.len {
             if let Slot::Set(f) = &self.slots[i] {
-                if f.name.is(key) { break; }
+                if f.name.equals(&name) { break; }
             }
             i += 1;
         }
