@@ -42,6 +42,37 @@ each yield. The test checks parent IDs and confirms the key is unset
 after both requests complete. This integration requires Rokio's
 task-local support in the test manifest only.
 
+## Event and span macros
+
+Use named fields or a literal message with the current subscriber.
+
+```rattle
+fn record() -> Result<bool, rastro::subscriber::Error> {
+    rastro::info!(target: "jobs", user = "kiwi", count = 3u32, active = true)
+}
+```
+
+* `rastro::warn!("retrying")` emits a literal message. For a dynamic
+  message use `message = value`. Formatting placeholders are unsupported.
+* `rastro::event!(name: "sent", target: "net", Level::INFO, size = 42u64)`
+  sets both labels. By default the target is the calling module and the
+  event name is `event <file>:<line>`. Explicit names and targets accept
+  string literals or byte arrays by reference.
+* `rastro::info_span!(id, "request", code = 201u16)` registers an existing
+  span ID. Call `dispatcher::try_close(id)` after use.
+* `rastro::fields!(ready = true, n = 4u32)` builds a reusable
+  `Result<Fields, Error>`. The macro accepts identifier keys. Values can
+  be numbers, booleans, strings, byte arrays by reference, `Text`, `Value`,
+  or a type implementing `field::FieldValue`. Use string literals for text
+  and byte string literals for binary values. An error stops evaluation
+  of later fields.
+* `rastro::event_enabled!(target: "jobs", Level::INFO)` checks the current
+  event filter. Use `span_enabled!` for spans and `enabled!` for either
+  kind. These checks return false for invalid targets. They do not
+  evaluate payload-dependent filters.
+
+See [compiled macro examples](tests/callsites.rt).
+
 ## Structured subscribers
 
 Use `Dispatch::new(Registry::<16>::new()).with_max_level(LevelFilter::INFO)`
@@ -596,12 +627,22 @@ Record and link operations return `Ok(false)` for disabled spans.
 Recording on a closed ID returns `Error::InvalidSpan`. Rastro accepts
 new field names at runtime within its field capacity.
 
-Construct metadata with `Metadata::new` instead of struct literals. Source
-locations are optional and supplied explicitly with `with_file(Text)`,
-`with_line(u32)` and `with_module_path(Text)`. Each text fits 48 bytes.
-The event macros do not capture call sites automatically. Enable
-`with_file(true)` and `with_line_number(true)` independently on the formatter
-for events and new spans. Missing locations are omitted in both output modes.
+Event and span macros capture the caller's file, line and module before
+filtering. Wrapping a macro preserves the outer invocation's location.
+Use `rastro::metadata!(name: "request", target: "api", Level::INFO)`
+to capture metadata without emitting a record. For manually constructed
+metadata, `Metadata::new` starts with no source location. Add one with
+`with_file(Text)`, `with_line(u32)` and `with_module_path(Text)`.
+
+Each text fits 48 bytes. A longer file or module path is omitted from
+the corresponding optional field. An oversized generated event name
+falls back to `event`. An oversized target or explicit name returns
+`Error::TextTooLong`. Supply a short target when the module path is too
+long. File paths follow the compiler's input paths. Use relative build
+paths when location output must be portable.
+
+Enable `with_file(true)` and `with_line_number(true)` independently on
+the formatter. Missing locations are omitted from output.
 
 `fields.declare(b"code")` and `fields.record(b"code", rastro::field::Empty)`
 reserve a field for a later value. Declarations count toward the six-field
@@ -682,9 +723,8 @@ source. This is separate from the timestamp supplied by `with_timer`.
 timestamp later leaves span timing disabled. If the elapsed clock fails
 or goes backwards, the close event omits both duration fields.
 
-Caller locations must be supplied explicitly. Pretty styling,
-control-character escaping and explicit
-location placement can differ from Rust. A formatted line is limited
+Pretty styling, control-character escaping and explicit location
+placement can differ from Rust. A formatted line is limited
 to 8192 bytes. The existing `fmt::Subscriber::new(writer)` keeps the
 original structured format and its original defaults.
 

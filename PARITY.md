@@ -34,6 +34,14 @@ both regex and literal modes produced identical parse decisions and
 Unicode input, nested repetition, alternatives, malformed patterns and
 48-byte boundaries.
 
+[Callsite tests](tests/callsites.rt) exercise the
+[tracing macros](https://github.com/tokio-rs/tracing/blob/c98e3b884d847d630acb2191043d2b2644d4713b/tracing/src/macros.rs).
+Compared 105 event and span metadata records across all five levels,
+including nested macro calls. Compared 256 events across 64 full,
+compact, pretty and JSON settings. File paths were normalized between
+Rust and Rattle. Names, targets, module paths, lines and formatted
+output matched.
+
 ## Remaining differences
 
 * Callers supply span IDs and explicitly close live spans. Copying a span
@@ -42,8 +50,11 @@ Unicode input, nested repetition, alternatives, malformed patterns and
 * Patterns support a bounded ASCII subset. Unicode property classes,
   flags, counted repetition, class set operations and general escape
   syntax are outside that subset. Debug comparisons cover common string
-  escapes. Arbitrary byte-array debug matching and automatic caller
-  location capture are unavailable.
+  escapes. Arbitrary byte-array debug matching is unavailable.
+* Macro fields support identifier keys and typed expressions. Rust
+  formatting, implicit debug and display modifiers are unavailable.
+  File and module metadata exceeding 48 bytes is omitted. Oversized
+  generated names fall back to a short label.
 * Reload handles stay on one thread. Reentrant access returns a busy
   error. Rastro checks the layer on each event and has no process-wide
   callsite interest cache or maximum-level hint to rebuild.

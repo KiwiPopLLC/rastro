@@ -272,3 +272,99 @@ impl DeclaredField {
     pub fn name(&self) -> &Text { &self.name }
     pub fn index(&self) -> usize { self.index }
 }
+
+impl Text {
+    pub fn from_str(value: &str) -> Result<Self, Error> {
+        if value.len() > 48 { return Err(Error::TextTooLong); }
+        let mut bytes = [0u8; 48];
+        let mut i = 0usize;
+        while i < value.len() { bytes[i] = value.as_bytes()[i]; i += 1; }
+        Ok(Text { bytes, len: i })
+    }
+
+    // Use a stable, short label when the full generated name cannot fit.
+    pub(crate) fn site(label: &str, file: &str, line: u32) -> Result<Self, Error> {
+        let mut name = match Self::from_str(label) { Ok(v) => v, Err(e) => return Err(e) };
+        let digits = Self::wide(line as u128, false);
+        if file.len() > 48 || name.len + 2 + file.len() + digits.len > 48 { return Ok(name); }
+        name.bytes[name.len] = b' ';
+        name.len += 1;
+        let mut i = 0usize;
+        while i < file.len() {
+            name.bytes[name.len] = file.as_bytes()[i];
+            name.len += 1;
+            i += 1;
+        }
+        name.bytes[name.len] = b':';
+        name.len += 1;
+        i = 0;
+        while i < digits.len {
+            name.bytes[name.len] = digits.bytes[i];
+            name.len += 1;
+            i += 1;
+        }
+        Ok(name)
+    }
+}
+
+/// Convert a typed macro argument into the same owned representation
+/// retained by Fields::record. Custom conversions can reject a value.
+pub trait FieldValue {
+    fn field_value(&self) -> Result<Value, Error>;
+}
+
+impl FieldValue for Value {
+    fn field_value(&self) -> Result<Value, Error> { Ok(*self) }
+}
+impl FieldValue for Text {
+    fn field_value(&self) -> Result<Value, Error> { Ok(Value::Text(*self)) }
+}
+impl<'a> FieldValue for &'a str {
+    fn field_value(&self) -> Result<Value, Error> {
+        match Text::from_str(*self) { Ok(v) => Ok(Value::Text(v)), Err(e) => Err(e) }
+    }
+}
+impl<'a, const N: usize> FieldValue for &'a [u8; N] {
+    fn field_value(&self) -> Result<Value, Error> {
+        match Text::new(*self) { Ok(v) => Ok(Value::Bytes(v)), Err(e) => Err(e) }
+    }
+}
+impl FieldValue for bool {
+    fn field_value(&self) -> Result<Value, Error> { Ok(Value::Bool(*self)) }
+}
+
+macro_rules! numbers {
+    ($variant:ident, $out:ty, $($ty:ty),+) => {
+        $(impl FieldValue for $ty {
+            fn field_value(&self) -> Result<Value, Error> { Ok(Value::$variant(*self as $out)) }
+        })+
+    };
+}
+numbers!(U64, u64, u8, u16, u32, u64, usize);
+numbers!(Signed, isize, i8, i16, i32, i64, isize);
+numbers!(I128, i128, i128);
+numbers!(U128, u128, u128);
+numbers!(F64, f64, f32, f64);
+
+impl Fields {
+    pub fn record_value<T: FieldValue>(&mut self, key: &str, value: &T) -> Result<(), Error> {
+        if key.len() == 0 { return Err(Error::EmptyName); }
+        let name = match Text::from_str(key) { Ok(v) => v, Err(e) => return Err(e) };
+        match value.field_value() { Ok(v) => self.put(name, v), Err(e) => Err(e) }
+    }
+}
+
+/// Names and targets accept ordinary string literals and the original
+/// byte-array spelling. Both are copied into the metadata record.
+pub trait MetadataText {
+    fn metadata_text(self) -> Result<Text, Error>;
+}
+impl<'a> MetadataText for &'a str {
+    fn metadata_text(self) -> Result<Text, Error> { Text::from_str(self) }
+}
+impl<'a, const N: usize> MetadataText for &'a [u8; N] {
+    fn metadata_text(self) -> Result<Text, Error> { Text::new(self) }
+}
+impl Text {
+    pub fn from_name<T: MetadataText>(value: T) -> Result<Text, Error> { value.metadata_text() }
+}

@@ -434,3 +434,21 @@ impl LevelFilter {
         }
     }
 }
+
+/// Macro support. Oversized optional source fields never discard an event.
+impl Metadata {
+    pub fn at_callsite(level: Level, file: &str, line: u32, module: &str, label: &str,
+        target: core::Option<Result<Text, Error>>, name: core::Option<Result<Text, Error>>)
+        -> Result<Self, Error> {
+        let t = match target { Some(v) => v, None => Text::from_str(module) };
+        let n = match name { Some(v) => v, None => Text::site(label, file, line) };
+        let target = match t { Ok(v) => v, Err(e) => return Err(e) };
+        let name = match n { Ok(v) => v, Err(e) => return Err(e) };
+        if target.len() == 0 || name.len() == 0 { return Err(Error::EmptyName); }
+        let mut meta = Metadata { target, name, level, file: Location::Missing,
+            module_path: Location::Missing, line: Location::Known(line) };
+        if let Ok(v) = Text::from_str(file) { meta = meta.with_file(v); }
+        if let Ok(v) = Text::from_str(module) { meta = meta.with_module_path(v); }
+        Ok(meta)
+    }
+}
