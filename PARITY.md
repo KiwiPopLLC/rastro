@@ -21,13 +21,18 @@ exercises layer and filter replacement. A comparison of live changes
 among six level filters produced 1,620 identical formatted lines across
 216 configurations.
 
+Standard JSON uses ordered span fields with numeric byte arrays and
+insertion-ordered event fields with hexadecimal byte strings. Both render
+128-bit integers as decimal strings. The [selector tests](tests/multifield.rt)
+cover upstream presence and numeric comparisons for wide values.
+
 ## Remaining differences
 
 * Callers supply span IDs and explicitly close live spans. Copying a span
   handle does not extend its lifetime. The dispatcher tracks eight live
   spans and eight nested entries. Fields and metadata have fixed storage.
-* Field selectors use literal matching. Regex and 128-bit numeric
-  selectors and automatic caller location capture are unavailable.
+* Field selectors use literal matching. Regex matching and automatic
+  caller location capture are unavailable.
 * Reload handles stay on one thread. Reentrant access returns a busy
   error. Rastro checks the layer on each event and has no process-wide
   callsite interest cache or maximum-level hint to rebuild.

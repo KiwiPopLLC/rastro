@@ -83,6 +83,42 @@ impl Line {
     }
     fn reset(&mut self) { self.style(b"\x1b[0m"); }
 
+    // tracing-subscriber stores JSON span fields in an ordered map. Keep
+    // event visitation and the caller's original field order independent.
+    pub(super) fn span_fields(&mut self, fields: &crate::Fields) {
+        let mut iter = fields.iter();
+        let first = match iter.next() { Some(f) => f, _ => return };
+        let mut sorted = [first; 6];
+        let mut len = 1usize;
+        while let Some(field) = iter.next() {
+            let mut pos = len;
+            while pos > 0 && before(&field.name, &sorted[pos - 1].name) {
+                sorted[pos] = sorted[pos - 1];
+                pos -= 1;
+            }
+            sorted[pos] = field;
+            len += 1;
+        }
+        let mut i = 0usize;
+        while i < len {
+            let f = sorted[i];
+            if let Value::Bytes(bytes) = &f.value {
+                if !self.first { self.byte(b','); }
+                self.first = false;
+                self.quoted(&f.name);
+                self.raw(b":[");
+                let mut j = 0usize;
+                while j < bytes.len() {
+                    if j != 0 { self.byte(b','); }
+                    self.unsigned(bytes.bytes()[j] as u64);
+                    j += 1;
+                }
+                self.byte(b']');
+            } else { crate::field::Visit::record(self, f); }
+            i += 1;
+        }
+    }
+
     fn plain(&mut self, text: &Text) {
         let mut i = 0usize;
         while i < text.len() {
@@ -482,4 +518,13 @@ impl<W: Writer> Subscriber<W> {
         event.current = if self.depth == 0 { Parent::Root } else { self.entered[self.depth - 1] };
         self.render_line(&Notification::Event(event), timed)
     }
+}
+
+fn before(left: &Text, right: &Text) -> bool {
+    let mut i = 0usize;
+    while i < left.len() && i < right.len() {
+        if left.bytes()[i] != right.bytes()[i] { return left.bytes()[i] < right.bytes()[i]; }
+        i += 1;
+    }
+    left.len() < right.len()
 }

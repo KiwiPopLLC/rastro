@@ -107,6 +107,7 @@ fn location() -> u8 {
 }
 
 pub fn run() -> u8 {
+    let bytes = span_bytes(); if bytes != 0 { return bytes; }
     let timing = span_timing(); if timing != 0 { return timing; }
     let f = floats(); if f != 0 { return f; }
     let empty = declared(); if empty != 0 { return empty; }
@@ -392,5 +393,37 @@ fn span_timing() -> u8 {
     if let Err(_) = retry.try_close(span) { return 236; }
     if !equal(&retry.subscriber().writer().out,
         b"test-01  INFO req: api: close time.busy=0.00ns time.idle=100ns\n") { return 237; }
+    0
+}
+
+// Event bytes use the debug fallback. JSON span storage has its own
+// ordered map and a byte visitor, including for late field updates.
+fn span_bytes() -> u8 {
+    let sink = rastro::fmt().without_time().json().with_target(false)
+        .with_writer(Buffer::<512>::new());
+    let mut d = Dispatch::new(sink);
+    let span = Span::request(1);
+    let raw = match Text::new(&[0u8, 1, 255]) { Ok(v) => v, _ => return 1 };
+    let empty = match Text::new(b"") { Ok(v) => v, _ => return 2 };
+    let mut f = Fields::new();
+    if let Err(_) = f.record(b"z", Value::I128(-9)) { return 3; }
+    if let Err(_) = f.record(b"raw", Value::Bytes(raw)) { return 4; }
+    let mut fields = f;
+    if let Err(_) = fields.declare(b"r") { return 5; }
+    if let Err(_) = fields.record(b"b", Value::Bool(false)) { return 6; }
+    if let Err(_) = fields.declare(b"unused") { return 7; }
+    if let Err(_) = fields.record(b"a", Value::U128(42)) { return 8; }
+    if let Err(_) = rastro::info_span!(d, span, b"app", b"read", fields) { return 9; }
+    if let Err(_) = d.enter(span) { return 10; }
+    let mut update = Fields::new();
+    if let Err(_) = update.record(b"r", Value::Bytes(empty)) { return 11; }
+    if let Err(_) = d.record(span, update) { return 12; }
+    if let Err(_) = rastro::info!(d, b"app", b"evt", f) { return 13; }
+    if let Err(_) = d.exit(span) { return 14; }
+    if let Err(_) = d.try_close(span) { return 15; }
+    if !equal(d.subscriber().writer(),
+        b"{\"level\":\"INFO\",\"fields\":{\"z\":\"-9\",\"raw\":\"[00 01 ff]\"},\"span\":{\"a\":\"42\",\"b\":false,\"r\":[],\"raw\":[0,1,255],\"z\":\"-9\",\"name\":\"read\"},\"spans\":[{\"a\":\"42\",\"b\":false,\"r\":[],\"raw\":[0,1,255],\"z\":\"-9\",\"name\":\"read\"}]}\n") {
+        return 16;
+    }
     0
 }

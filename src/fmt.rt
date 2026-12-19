@@ -493,7 +493,7 @@ impl Line {
         if let Context::Live(_, meta, fields) = ctx {
             self.byte(b'{');
             self.first = true;
-            fields.visit(self);
+            if self.standard { self.span_fields(fields); } else { fields.visit(self); }
             if !self.first { self.byte(b','); }
             self.raw(b"\"name\":");
             self.quoted(&meta.name);

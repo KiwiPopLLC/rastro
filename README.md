@@ -250,7 +250,10 @@ match because subtracting equal infinities produces NaN.
 
 Other literals, including malformed numbers, match text exactly. For
 example, `1e+` is literal text here and a pattern in Rust's default
-regex mode. Regex and 128-bit value filters remain unsupported.
+regex mode. Regex matching remains unsupported. As in tracing-subscriber,
+a presence selector such as `[work{x}]=debug` sees 128-bit fields, but
+numeric selectors such as `[work{x=42}]=debug` do not match them. The
+upstream visitor handles 128-bit values through its debug fallback.
 See the [multi-field tests](tests/multifield.rt).
 
 Use `Dispatch::span_enabled` to check registration and `Dispatch::enabled`
@@ -509,10 +512,14 @@ fixed-size integer buffers and does not require a JSON dependency.
 `Value::I128`, `Value::U128` and `Value::Bytes` dispatch to
 `Visit::record_i128`, `record_u128` and `record_bytes` respectively.
 Byte values use the existing 48-byte Text storage without UTF-8
-conversion. The JSON formatter matches tracing-subscriber's debug
-fallback for these fields. It writes wide integers as decimal strings
-and byte sequences as lowercase hex strings such as `"[00 01 ff]"`.
-The [output tests](tests/output.rt) include both 128-bit extremes.
+conversion. JSON stores wide integers as decimal strings. In
+`rastro::fmt().json()`, event fields retain insertion order and byte
+sequences appear as lowercase hex strings such as `"[00 01 ff]"`. Span
+fields are sorted by key, followed by the span name. Their byte sequences
+appear as numeric arrays such as `[0,1,255]`. The diagnostic
+`Subscriber::new(writer).json()` keeps insertion order and hex strings
+in both places. The [output tests](tests/output.rt) include both 128-bit
+extremes and late span updates.
 
 `Event::fields()` and `Fields::iter()` borrow recorded fields in insertion
 order. They expose `len`, `next` and `next_back`. Updating a value
