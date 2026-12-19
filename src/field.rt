@@ -8,6 +8,27 @@ pub struct Text {
 }
 
 impl Text {
+    // An optional sign and at most 39 decimal digits fit in a Text.
+    pub(crate) fn wide(magnitude: u128, negative: bool) -> Text {
+        let mut text = Text { bytes: [0u8; 48], len: 0 };
+        if negative { text.bytes[0] = b'-'; text.len = 1; }
+        let mut digits = [0u8; 39];
+        let mut n = magnitude;
+        let mut i = 0usize;
+        loop {
+            digits[i] = b'0' + (n % 10) as u8;
+            i += 1;
+            n = n / 10;
+            if n == 0 { break; }
+        }
+        while i > 0 {
+            i -= 1;
+            text.bytes[text.len] = digits[i];
+            text.len += 1;
+        }
+        text
+    }
+
     pub fn new<const N: usize>(value: &[u8; N]) -> Result<Text, Error> {
         Text::from_prefix(value, N)
     }

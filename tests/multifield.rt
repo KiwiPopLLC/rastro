@@ -151,6 +151,9 @@ fn floats() -> u8 {
     if !compare(b"[work{flag=true,x}]=debug", Value::I128(42), true) { return 109; }
     let max = Value::U128(340282366920938463463374607431768211455u128);
     if !compare(b"[work{flag=true,x=340282366920938463463374607431768211455}]=debug", max, false) { return 110; }
+    if !compare(b"[work{flag=true,x=^[0-9]+$}]=debug", max, true) { return 111; }
+    if !compare(b"[work{flag=true,x=^-[0-9]+$}]=debug", Value::I128(-42), true) { return 112; }
+    if !compare(b"[work{flag=true,x=^[0-9]+$}]=debug", Value::U64(42), false) { return 113; }
     let nan = Value::F64(f64::from_bits(9221120237041090561));
     let infinity = Value::F64(f64::from_bits(9218868437227405312));
     let text = match rastro::Text::new(b"1.0") { Ok(t) => t, _ => return 84 };

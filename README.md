@@ -248,13 +248,40 @@ an integer. Like tracing-subscriber, the absolute difference must be
 strictly less than 2⁻⁵². A NaN literal matches any NaN. Infinities never
 match because subtracting equal infinities produces NaN.
 
-Other literals, including malformed numbers, match text exactly. For
-example, `1e+` is literal text here and a pattern in Rust's default
-regex mode. Regex matching remains unsupported. As in tracing-subscriber,
-a presence selector such as `[work{x}]=debug` sees 128-bit fields, but
-numeric selectors such as `[work{x=42}]=debug` do not match them. The
-upstream visitor handles 128-bit values through its debug fallback.
-See the [multi-field tests](tests/multifield.rt).
+### Text patterns in field selectors
+
+After typed parsing, remaining text is a regular expression by default.
+Use anchors for an exact full-field test.
+
+```rattle
+let routes = EnvFilter::try_new(b"[work{x=^(api|db)-[0-9]+$}]=debug");
+let literal = EnvFilter::builder().with_regex(false)
+    .parse(b"[work{x=\"api.*\"}]=debug");
+```
+
+The first filter enables debug events inside a work span with a value
+such as `api-42`. The second compares Rust-style debug output including
+the quotes around the string `api.*`. Use the builder to disable regex
+before parsing untrusted directives. The setting also applies to
+environment input, added directives, clones and reloads. Standalone
+`Directive::from_str` validates patterns before addition.
+
+Patterns hold up to 48 printable ASCII bytes within the selector grammar.
+Supported operators include `.`, `^`, `$`, ranges and negated classes,
+alternation, groups including `(?:...)`, and greedy or lazy `?`, `*`
+and `+`. A dot consumes one UTF-8 scalar except newline. The ordered
+matcher follows tracing-subscriber 0.3.24 and matchers 0.2. It can start
+inside a field and tests acceptance at end of input. For example, `abc`
+matches `xabc` and fails on `abcc`. Use `.*abc.*` for a substring test.
+The compiler validates expressions at parse time and rebuilds a bounded
+machine on the stack for each comparison. Invalid patterns return
+`ParseErrorKind::Regex` with a byte offset. Lossy parsing skips them.
+
+A presence selector such as `[work{x}]=debug` sees 128-bit fields.
+The upstream visitor receives these through its debug fallback, so
+`[work{x=42}]=debug` misses a 128-bit 42 while `[work{x=^42$}]=debug`
+matches its decimal text. See the [pattern tests](tests/pattern.rt)
+and [multi-field tests](tests/multifield.rt).
 
 Use `Dispatch::span_enabled` to check registration and `Dispatch::enabled`
 for events in context. Calling `EnvFilter::enabled` directly checks only

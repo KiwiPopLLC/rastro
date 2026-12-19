@@ -358,7 +358,7 @@ struct Line { durations: bool, standard: bool, pretty: bool, ansi: bool, stamp: 
 
 // Return the width of one well-formed non-ASCII scalar, or zero at an
 // invalid byte. Reject overlong sequences, surrogates and values above U+10FFFF.
-fn utf8_width(text: &Text, i: usize) -> usize {
+pub(crate) fn utf8_width(text: &Text, i: usize) -> usize {
     if i >= text.len() { return 0; }
     let bytes = text.bytes();
     let first = bytes[i];
@@ -396,17 +396,8 @@ impl Line {
 
     fn wide(&mut self, magnitude: u128, negative: bool) {
         if self.json { self.byte(b'"'); }
-        if negative { self.byte(b'-'); }
-        let mut digits = [0u8; 39];
-        let mut n = magnitude;
-        let mut i = 0usize;
-        loop {
-            digits[i] = b'0' + (n % 10) as u8;
-            i += 1;
-            n = n / 10;
-            if n == 0 { break; }
-        }
-        while i > 0 { i -= 1; self.byte(digits[i]); }
+        let text = Text::wide(magnitude, negative);
+        if let Err(_) = self.storage.write(text.bytes(), text.len()) { self.full = true; }
         if self.json { self.byte(b'"'); }
     }
 

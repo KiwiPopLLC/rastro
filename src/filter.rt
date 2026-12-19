@@ -106,6 +106,7 @@ impl<S: Subscriber> Subscriber for Targets<S> {
     }
 }
 
+mod pattern;
 pub mod env;
 pub use env::{Builder, Directive, EnvFilter, ParseError, ParseErrorKind, FromEnvError};
 

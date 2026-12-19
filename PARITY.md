@@ -26,13 +26,24 @@ insertion-ordered event fields with hexadecimal byte strings. Both render
 128-bit integers as decimal strings. The [selector tests](tests/multifield.rt)
 cover upstream presence and numeric comparisons for wide values.
 
+[Pattern tests](tests/pattern.rt) follow the
+[EnvFilter builder](https://github.com/tokio-rs/tracing/blob/c98e3b884d847d630acb2191043d2b2644d4713b/tracing-subscriber/src/filter/env/builder.rs)
+and its field visitor. With tracing-subscriber 0.3.24, 143 expressions in
+both regex and literal modes produced identical parse decisions and
+12,195 matching span-entry outcomes across 45 text values. Cases included
+Unicode input, nested repetition, alternatives, malformed patterns and
+48-byte boundaries.
+
 ## Remaining differences
 
 * Callers supply span IDs and explicitly close live spans. Copying a span
   handle does not extend its lifetime. The dispatcher tracks eight live
   spans and eight nested entries. Fields and metadata have fixed storage.
-* Field selectors use literal matching. Regex matching and automatic
-  caller location capture are unavailable.
+* Patterns support a bounded ASCII subset. Unicode property classes,
+  flags, counted repetition, class set operations and general escape
+  syntax are outside that subset. Debug comparisons cover common string
+  escapes. Arbitrary byte-array debug matching and automatic caller
+  location capture are unavailable.
 * Reload handles stay on one thread. Reentrant access returns a busy
   error. Rastro checks the layer on each event and has no process-wide
   callsite interest cache or maximum-level hint to rebuild.
