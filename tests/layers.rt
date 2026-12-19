@@ -69,6 +69,10 @@ pub fn run() -> u8 {
     let empty = match EnvFilter::try_new(b"") { Ok(f) => f, _ => return 172 };
     let error = match Metadata::new(b"db", b"query", Level::ERROR) { Ok(m) => m, _ => return 173 };
     let warn = match Metadata::new(b"db", b"query", Level::WARN) { Ok(m) => m, _ => return 174 };
+    let mixed = EnvFilter::new(b"off,bad=bogus,db=warn,invalid=bad");
+    if !mixed.enabled(&warn) { return 235; }
+    let invalid = EnvFilter::new(b"db=wrong");
+    if !invalid.enabled(&error) || invalid.enabled(&warn) { return 236; }
     if !empty.enabled(&error) || empty.enabled(&warn) { return 175; }
     let prefix = match EnvFilter::from_prefix(b"debug,db=off!", 12) { Ok(f) => f, _ => return 176 };
     if prefix.enabled(&error) { return 177; }

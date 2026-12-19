@@ -230,3 +230,5 @@ Override `Visit::record_bool`, `record_i64`, `record_u64` or `record_str` to ins
 Use `Instrumented::span` and `span_mut` to inspect or replace the span before polling. `inner` and `inner_mut` borrow the unpinned future. `into_inner` removes the instrumentation and releases the dispatch borrow.
 
 `dispatcher::has_been_set()` records whether a default dispatch has ever been installed. It stays true after a scoped default ends.
+
+`EnvFilter::new` skips invalid or excess directives and defaults to ERROR if none remain. It emits no diagnostics. Use `try_new` for strict parsing with a byte offset, including when exceeding the 16-target limit.
