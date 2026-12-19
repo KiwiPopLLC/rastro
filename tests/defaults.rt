@@ -127,6 +127,7 @@ pub fn run() -> u8 {
     if emit() { return 179; }
     let mut d = Dispatch::new(Registry::<9>::new());
     let n = dispatcher::with_default(&mut d, outer);
+    if !dispatcher::has_been_set() { return 231; }
     if n != 0 { return n; }
     if d.subscriber().len() != 9 || emit() { return 180; }
     match d.subscriber().get(6) {

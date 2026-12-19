@@ -228,3 +228,5 @@ local fixtures only.
 Override `Visit::record_bool`, `record_i64`, `record_u64` or `record_str` to inspect typed fields in insertion order. Each defaults to `record`, so visitors can specialize just the values they need.
 
 Use `Instrumented::span` and `span_mut` to inspect or replace the span before polling. `inner` and `inner_mut` borrow the unpinned future. `into_inner` removes the instrumentation and releases the dispatch borrow.
+
+`dispatcher::has_been_set()` records whether a default dispatch has ever been installed. It stays true after a scoped default ends.

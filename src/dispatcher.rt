@@ -22,10 +22,16 @@ enum Slot {
     Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent),
 }
 
-struct State { global: Slot, local: Slot, busy: bool }
+struct State { global: Slot, local: Slot, busy: bool, installed: bool }
 static STATE: UnsafeCell<State> = UnsafeCell::new(State {
-    global: Slot::Empty, local: Slot::Empty, busy: false,
+    global: Slot::Empty, local: Slot::Empty, busy: false, installed: false,
 });
+
+/// Remains true after the first scoped or global dispatch is installed.
+pub fn has_been_set() -> bool {
+    // As with acquire, STATE is confined to the single runtime thread.
+    unsafe { (*STATE.get()).installed }
+}
 
 fn handle<S: Subscriber>(ptr: *mut u8, action: Action) -> Result<bool, Error> {
     // Only bind::<S> pairs this callback with a pointer. The owner is live
@@ -127,6 +133,7 @@ pub fn set_global_default<S: Subscriber + Drop + 'static>(
     unsafe {
         mem::store(ptr, dispatch);
         (*STATE.get()).global = bind(ptr);
+        (*STATE.get()).installed = true;
     }
     Ok(())
 }
@@ -139,6 +146,7 @@ pub(crate) struct Scope { previous: Slot }
 pub(crate) unsafe fn scope<S: Subscriber>(dispatch: &mut Dispatch<S>) -> Scope {
     let state = unsafe { &mut *STATE.get() };
     let previous = state.local;
+    state.installed = true;
     state.local = bind(&raw mut *dispatch);
     Scope { previous }
 }
