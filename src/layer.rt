@@ -43,6 +43,7 @@ pub trait SubscriberExt: Subscriber {
 impl<S: Subscriber> SubscriberExt for S {}
 
 impl<L, S> Layered<L, S> {
+    pub(crate) fn into_parts(self) -> (L, S) { (self.layer, self.inner) }
     pub fn inner(&self) -> &S { &self.inner }
     pub fn inner_mut(&mut self) -> &mut S { &mut self.inner }
     pub fn layer(&self) -> &L { &self.layer }

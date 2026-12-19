@@ -104,6 +104,21 @@ pub mod layer;
 pub use filter::EnvFilter;
 
 pub mod prelude {
+    pub use crate::util::SubscriberInitExt;
     pub use crate::layer::SubscriberExt;
     pub use crate::{Instrument, WithSubscriber};
+}
+
+pub mod util;
+pub use fmt::fmt;
+
+/// Dispatch already owns the active span table. A layer stack needs no
+/// additional event history unless the caller selects Registry<N>.
+#[derive(Drop)]
+pub struct SpanRegistry {}
+
+pub fn registry() -> SpanRegistry { SpanRegistry {} }
+
+impl subscriber::Subscriber for SpanRegistry {
+    fn record(&mut self, _note: Notification) -> Result<(), subscriber::Error> { Ok(()) }
 }

@@ -1,4 +1,4 @@
-//! Clocks are supplied by the application. Rastro has no OS dependency.
+//! Reusable clocks for application-supplied timers and the stdout formatter.
 use crate::{Text, subscriber::Error};
 
 #[derive(Drop)]
@@ -58,7 +58,7 @@ fn leap(year: u64) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
-fn utc(nanos: u64) -> Result<Text, Error> {
+pub(super) fn utc(nanos: u64) -> Result<Text, Error> {
     let seconds = nanos / 1000000000;
     let mut days = seconds / 86400;
     let mut year = 1970u64;

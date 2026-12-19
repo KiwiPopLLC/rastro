@@ -1,0 +1,124 @@
+use rastro::{Fields, Value, LevelFilter, Metadata, Span, Text, dispatcher, subscriber};
+use rastro::prelude::{SubscriberExt, SubscriberInitExt};
+use rastro::filter::{filter_fn, dynamic_filter_fn};
+use rastro::subscriber::{Activity, Scope};
+
+fn database(m: &Metadata) -> bool { m.target().is(b"db") }
+
+fn inside(m: &Metadata, scope: &Scope) -> bool {
+    if m.name().is(b"request") { return true; }
+    if let Activity::Active(meta, _) = &scope[0] { return meta.name().is(b"request"); }
+    false
+}
+
+fn emit() -> u8 {
+    let mut f = Fields::new();
+    let ready = match Text::new(b"ready") { Ok(t) => t, _ => return 1 };
+    let query = match Text::new(b"query") { Ok(t) => t, _ => return 2 };
+    let user = match Text::new(b"kiwi") { Ok(t) => t, _ => return 3 };
+    if let Err(_) = f.record(b"message", Value::Text(ready)) { return 4; }
+    if let Err(_) = f.record(b"n", Value::U64(42)) { return 5; }
+    if let Err(_) = f.record(b"ok", Value::Bool(true)) { return 6; }
+    match rastro::debug!(b"app", b"hidden", Fields::new()) { Ok(false) => {}, _ => return 7 }
+    if let Err(_) = rastro::info!(b"app", b"evt", f) { return 8; }
+    let mut g = Fields::new();
+    if let Err(_) = g.record(b"message", Value::Text(query)) { return 9; }
+    if let Err(_) = g.record(b"user", Value::Text(user)) { return 10; }
+    match rastro::warn!(b"db", b"evt", g) { Ok(true) => {}, _ => return 11 }
+    let mut h = Fields::new();
+    if let Err(_) = h.record(b"code", Value::U64(7)) { return 12; }
+    match rastro::error!(b"db", b"evt", h) { Ok(true) => 0, _ => 13 }
+}
+
+fn both() -> u8 {
+    let rc = emit(); if rc != 0 { return rc; }
+    let span = Span::request(1);
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"id", Value::U64(13)) { return 14; }
+    match rastro::info_span!(span, b"app", b"request", fields) { Ok(true) => {}, _ => return 15 }
+    if let Err(_) = dispatcher::enter(span) { return 16; }
+    let rc = emit();
+    if let Err(_) = dispatcher::exit(span) { return 17; }
+    if let Err(_) = dispatcher::try_close(span) { return 18; }
+    rc
+}
+
+fn dynamic() -> u8 {
+    let mut d = rastro::Dispatch::new(rastro::registry().with(dynamic_filter_fn(inside)));
+    match rastro::info!(d, b"app", b"evt", Fields::new()) { Ok(false) => {}, _ => return 19 }
+    let span = Span::request(2);
+    match rastro::info_span!(d, span, b"app", b"request", Fields::new()) { Ok(true) => {}, _ => return 20 }
+    if let Err(_) = d.enter(span) { return 21; }
+    let mut i = 0usize;
+    while i < 1000 {
+        match rastro::info!(d, b"app", b"evt", Fields::new()) { Ok(true) => {}, _ => return 22 }
+        i += 1;
+    }
+    if let Err(_) = d.exit(span) { return 23; }
+    match rastro::info!(d, b"app", b"evt", Fields::new()) { Ok(false) => 0, _ => 24 }
+}
+
+fn environment() -> u8 {
+    if let Err(_) = rastro::fmt::try_init() { return 31; }
+    match rastro::registry().init() {
+        Err(rastro::util::TryInitError::AlreadySet) => {}, _ => return 32,
+    }
+    if let Err(_) = rastro::info!(b"app", b"evt", Fields::new()) { return 33; }
+    if let Err(_) = rastro::debug!(b"db", b"evt", Fields::new()) { return 34; }
+    if let Err(_) = rastro::error!(b"db", b"evt", Fields::new()) { return 35; }
+    0
+}
+
+fn main() -> u8 {
+    let args = core::process::arguments();
+    let mut i = 0usize;
+    while i < args.len() && args.byte(i) != 0 { i += 1; }
+    if i + 1 < args.len() { return environment(); }
+    let filtered = rastro::fmt().with_env_filter(rastro::EnvFilter::new(b"warn,db=debug"))
+        .without_time().with_ansi(false).with_writer(rastro::fmt::Buffer::<32>::new()).finish();
+    let mut d = rastro::Dispatch::new(filtered);
+    match rastro::info!(d, b"app", b"evt", Fields::new()) { Ok(false) => {}, _ => return 36 }
+    match rastro::debug!(d, b"db", b"evt", Fields::new()) { Ok(true) => {}, _ => return 37 }
+    if d.subscriber().inner().writer().len() == 0 { return 38; }
+    let rc = dynamic(); if rc != 0 { return rc; }
+    let plain = rastro::fmt::Subscriber::builder().without_time().with_ansi(false).finish();
+    let rc = subscriber::with_default(plain, both); if rc != 0 { return rc; }
+    let rc = subscriber::with_default(rastro::fmt().without_time().with_ansi(true).finish(), both);
+    if rc != 0 { return rc; }
+    let compact = rastro::fmt::fmt().without_time().compact().with_ansi(false).finish();
+    let rc = subscriber::with_default(compact, both); if rc != 0 { return rc; }
+    let pretty = rastro::fmt().without_time().pretty().with_ansi(false).with_file(false).with_line_number(false);
+    let rc = subscriber::with_default(pretty, both); if rc != 0 { return rc; }
+    let rc = subscriber::with_default(rastro::fmt().without_time().json().finish(), both);
+    if rc != 0 { return rc; }
+    let full = rastro::fmt::FmtSpan::FULL;
+    let rc = subscriber::with_default(rastro::fmt().without_time().with_ansi(false).with_span_events(full), lifecycle);
+    if rc != 0 { return rc; }
+    let rc = subscriber::with_default(rastro::fmt().without_time().json().with_span_events(full), lifecycle);
+    if rc != 0 { return rc; }
+    let configured = rastro::registry().with(filter_fn(database)).with(LevelFilter::WARN)
+        .with(rastro::fmt::layer().without_time().with_ansi(false));
+    if let Err(_) = configured.try_init() { return 25; }
+    match rastro::fmt::try_init() {
+        Err(rastro::util::TryInitError::AlreadySet) => {}, _ => return 26,
+    }
+    match rastro::fmt().init() {
+        Err(rastro::util::TryInitError::AlreadySet) => {}, _ => return 27,
+    }
+    emit()
+}
+
+fn lifecycle() -> u8 {
+    let span = Span::request(1);
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"id", Value::U64(13)) { return 41; }
+    match rastro::info_span!(span, b"app", b"request", fields) { Ok(true) => {}, _ => return 42 }
+    if let Err(_) = dispatcher::enter(span) { return 43; }
+    let mut f = Fields::new();
+    let message = match Text::new(b"ready") { Ok(t) => t, _ => return 44 };
+    if let Err(_) = f.record(b"message", Value::Text(message)) { return 45; }
+    if let Err(_) = rastro::info!(b"app", b"evt", f) { return 46; }
+    if let Err(_) = dispatcher::exit(span) { return 47; }
+    if let Err(_) = dispatcher::try_close(span) { return 48; }
+    0
+}

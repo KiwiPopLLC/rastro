@@ -260,7 +260,7 @@ fn main() -> u8 {
 }
 ```
 
-`fmt::Subscriber` writes compact key-value lines by default. Select
+`fmt::Subscriber::new(writer)` writes compact key-value lines by default. Select
 `.json()` for newline-delimited JSON, `.with_target(false)` to hide the
 target and `.with_max_level(...)` for level filtering. Only events are
 written by default. `FmtSpan::ACTIVE` also includes entry and exit.
@@ -455,7 +455,7 @@ and ends in 2554. Use `fmt::time::uptime(clock)` with a monotonic
 nanosecond clock to capture an epoch and print elapsed seconds with
 nine fractional digits. A backwards reading returns Error::Rejected.
 
-Applications supply the clock to keep the core independent of the OS.
+Applications can supply a clock to override the standard Linux wall clock.
 `Timer::Custom` accepts a function returning Result<Text, Error>.
 JSON and compact records escape the result. The clock runs once per
 emitted line and a failed clock writes nothing. `without_time()` removes
@@ -515,3 +515,58 @@ initial field names for this lookup. Later records do not extend that
 list. Unlike tracing's static callsite metadata, lookup requires the
 span to be live in the current dispatch. The existing record API still
 allows dynamic records beyond the initial declaration.
+
+## Standard formatter and initialization
+
+`rastro::fmt()`, `fmt::fmt()` and `fmt::Subscriber::builder()` start a
+[tracing-subscriber](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/fmt/)
+style formatter with INFO maximum verbosity, UTC timestamps and stdout.
+The compiler manifest now includes the bootstrap `os` crate for stdout
+and CLOCK_REALTIME. No Rokio runtime is required. A nonempty `NO_COLOR`
+disables ANSI styling. Override with `with_ansi(bool)`. Use `finish()`
+to pass a configured subscriber to a scoped dispatch.
+
+```rattle
+use rastro::prelude::{SubscriberExt, SubscriberInitExt};
+use rastro::{LevelFilter, Metadata};
+
+fn database(meta: &Metadata) -> bool { meta.target().is(b"db") }
+
+fn main() -> u8 {
+    let subscriber = rastro::registry()
+        .with(rastro::filter::filter_fn(database))
+        .with(LevelFilter::WARN)
+        .with(rastro::fmt::layer().without_time().with_ansi(false));
+    match subscriber.try_init() { Ok(()) => 0, Err(_) => 1 }
+}
+```
+
+`registry()` relies on Dispatch's eight live span slots without keeping a
+history of every event. Use `Registry<N>` when a bounded history is useful.
+`filter_fn` takes a metadata predicate. `dynamic_filter_fn` also sees the
+current eight-slot scope. Both predicates are function pointers evaluated
+during enablement. Subscriber-wide filters affect all attached layers.
+The formatting layer accepts TRACE by default so the stack can set the
+level. Direct subscribers report writer errors. Layer callbacks cannot
+return errors.
+
+`fmt::try_init()` loads `RUST_LOG` using `EnvFilter::from_default_env()`,
+falling back to ERROR. Both `init()` and `try_init()` return a Result.
+A second installation returns `TryInitError::AlreadySet` and preserves
+the first global subscriber. All installations share the single-threaded
+global dispatch. No Rust log bridge is installed.
+
+Standard output uses the `message` field as the human-readable message.
+The event metadata name remains available to filters. Full, compact,
+pretty and JSON formats include span context. `FmtSpan::FULL` emits
+new, enter, exit and close messages. This implementation omits busy and
+idle duration measurements, thread metadata and automatic caller
+locations. Pretty styling, control-character escaping and explicit
+location placement can differ from Rust. A formatted line is limited
+to 8192 bytes. The existing `fmt::Subscriber::new(writer)` keeps the
+original structured format and its original defaults.
+
+The [standard formatter checks](tests/standard.rt) use the `crates-fmt`
+manifest. Run without arguments for formatting and registry checks or
+with an extra argument to exercise fresh global initialization using
+the current environment.

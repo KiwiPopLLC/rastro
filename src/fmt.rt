@@ -75,6 +75,10 @@ enum Change<W, B> { Replace(B), Map(fn(W) -> B) }
 
 #[derive(Drop)]
 pub struct Subscriber<W> {
+    standard: bool,
+    pretty: bool,
+    compact: bool,
+    ansi: bool,
     writer: W,
     timer: core::Option<Timer>,
     json: bool,
@@ -86,14 +90,16 @@ pub struct Subscriber<W> {
     current: bool,
     list: bool,
     contexts: [Context; 8],
+    entered: [Parent; 8],
+    depth: usize,
     spans: FmtSpan,
     level: LevelFilter,
 }
 
 impl<W: Writer> Subscriber<W> {
     pub fn new(writer: W) -> Subscriber<W> {
-        Subscriber { writer, timer: None, json: false, target: true, show_level: true, file: false, line_number: false,
-            flatten: false, current: false, list: false, contexts: [Context::Empty; 8],
+        Subscriber { standard: false, pretty: false, compact: false, ansi: false, writer, timer: None, json: false, target: true, show_level: true, file: false, line_number: false,
+            flatten: false, current: false, list: false, contexts: [Context::Empty; 8], entered: [Parent::Root; 8], depth: 0,
             spans: FmtSpan::NONE, level: LevelFilter::TRACE }
     }
 
@@ -111,9 +117,10 @@ impl<W: Writer> Subscriber<W> {
             Change::Map(f) => f(self.writer),
         };
         Subscriber {
+            standard: self.standard, pretty: self.pretty, compact: self.compact, ansi: self.ansi,
             writer, timer: self.timer, json: self.json, target: self.target, show_level: self.show_level,
             file: self.file, line_number: self.line_number, flatten: self.flatten, current: self.current,
-            list: self.list, contexts: self.contexts, spans: self.spans, level: self.level,
+            list: self.list, contexts: self.contexts, entered: self.entered, depth: self.depth, spans: self.spans, level: self.level,
         }
     }
 
@@ -125,8 +132,25 @@ impl<W: Writer> Subscriber<W> {
 
     pub fn with_timer(mut self, timer: Timer) -> Self { self.timer = Some(timer); self }
     pub fn without_time(mut self) -> Self { self.timer = None; self }
-    pub fn json(mut self) -> Subscriber<W> { self.json = true; self }
-    pub fn compact(mut self) -> Subscriber<W> { self.json = false; self }
+    pub fn json(mut self) -> Subscriber<W> {
+        self.json = true;
+        if self.standard { self.current = true; self.list = true; }
+        self
+    }
+    pub fn with_ansi(mut self, yes: bool) -> Self { self.ansi = yes; self }
+    pub fn pretty(mut self) -> Self {
+        self.standard = true;
+        self.pretty = true;
+        self.compact = false;
+        self.json = false;
+        self
+    }
+    pub fn compact(mut self) -> Subscriber<W> {
+        self.json = false;
+        self.pretty = false;
+        self.compact = true;
+        self
+    }
     pub fn with_file(mut self, yes: bool) -> Self { self.file = yes; self }
     pub fn with_line_number(mut self, yes: bool) -> Self { self.line_number = yes; self }
     pub fn with_level(mut self, yes: bool) -> Subscriber<W> { self.show_level = yes; self }
@@ -146,9 +170,10 @@ impl<W: Writer> crate::subscriber::Subscriber for Subscriber<W> {
 
     fn record(&mut self, note: Notification) -> Result<(), Error> {
         // Stage one slot so a failed line write leaves the live span unchanged.
-        let update = if self.spans.0 != 0 || (self.json && (self.current || self.list)) {
+        let update = if self.standard || self.spans.0 != 0 || (self.json && (self.current || self.list)) {
             match self.pending(&note) { Ok(v) => v, Err(e) => return Err(e) }
         } else { (8usize, Context::Empty) };
+        if self.standard { return self.standard_record(&note, update, true); }
         if self.spans.includes(&note) {
             if let Err(e) = self.write_line(&note) { return Err(e); }
         }
@@ -182,7 +207,7 @@ impl<W: Writer> Subscriber<W> {
                 Err(Error::Full)
             }
             Notification::Record(span, fields) => {
-                if !self.json || !(self.current || self.list) { return Ok((8, Context::Empty)); }
+                if !self.standard && (!self.json || !(self.current || self.list)) { return Ok((8, Context::Empty)); }
                 let i = self.find(span.trace_id, span.span_id);
                 if i == 8 { return Err(Error::InvalidSpan); }
                 if let Context::Live(s, metadata, old) = self.contexts[i] {
@@ -210,7 +235,15 @@ impl<W: Writer> Subscriber<W> {
             }
         }
         if !self.list { return; }
-        let span = match event.current { Parent::Span(s) => s, Parent::Root => return };
+        let span = match event.current {
+            Parent::Span(s) => s,
+            Parent::Root => {
+                if self.standard {
+                    if let Parent::Span(_) = event.parent { line.key(b"spans"); line.raw(b"[]"); }
+                }
+                return;
+            }
+        };
         let mut path = [0usize; 8];
         let mut n = 0usize;
         let mut id = span.span_id;
@@ -238,7 +271,7 @@ impl<W: Writer> Subscriber<W> {
             Some(timer) => match timer.format_time() { Ok(t) => Some(t), Err(e) => return Err(e) },
             None => None,
         };
-        let mut line = Line { stamp,
+        let mut line = Line { stamp, standard: self.standard, pretty: self.pretty, ansi: self.ansi && !self.json,
             storage: Buffer::<8192>::new(), full: false, json: self.json, first: true,
         };
         match note {
@@ -263,15 +296,19 @@ impl<W: Writer> Subscriber<W> {
             Notification::Exit(span) => { line.begin(b"exit"); line.span(span); },
             Notification::Close(span) => { line.begin(b"close"); line.span(span); },
             Notification::Event(event) => {
-                line.begin(b"event");
-                line.metadata(&event.metadata, self.target, self.show_level, self.file, self.line_number);
-                if let Parent::Span(span) = &event.parent { line.span(span); }
-                if self.json && self.flatten {
-                    line.first = false;
-                    event.fields.visit(&mut line);
-                } else { line.fields(&event.fields); }
-                if self.json && (self.current || self.list) {
-                    self.scope(&mut line, event);
+                if self.standard {
+                    self.standard_event(&mut line, event);
+                } else {
+                    line.begin(b"event");
+                    line.metadata(&event.metadata, self.target, self.show_level, self.file, self.line_number);
+                    if let Parent::Span(span) = &event.parent { line.span(span); }
+                    if self.json && self.flatten {
+                        line.first = false;
+                        event.fields.visit(&mut line);
+                    } else { line.fields(&event.fields); }
+                    if self.json && (self.current || self.list) {
+                        self.scope(&mut line, event);
+                    }
                 }
             },
         }
@@ -298,7 +335,7 @@ impl<W: Writer> Subscriber<W> {
 // Six fields with 48-byte names and values plus metadata fit even when
 // every input byte is escaped to six ASCII bytes.
 #[derive(Drop)]
-struct Line { stamp: core::Option<Text>, storage: Buffer<8192>, full: bool, json: bool, first: bool }
+struct Line { standard: bool, pretty: bool, ansi: bool, stamp: core::Option<Text>, storage: Buffer<8192>, full: bool, json: bool, first: bool }
 
 // Return the width of one well-formed non-ASCII scalar, or zero at an
 // invalid byte. Reject overlong sequences, surrogates and values above U+10FFFF.
@@ -414,7 +451,10 @@ impl Line {
     }
 
     fn key<const N: usize>(&mut self, name: &[u8; N]) {
-        if self.json { self.raw(b",\""); } else { self.byte(b' '); }
+        if self.json {
+            if self.storage.len != 1 { self.byte(b','); }
+            self.byte(b'"');
+        } else { self.byte(b' '); }
         self.raw(name);
         if self.json { self.raw(b"\":"); } else { self.byte(b'='); }
     }
@@ -465,7 +505,7 @@ impl Line {
     }
 
     fn fields(&mut self, fields: &Fields) {
-        if self.json { self.raw(b",\"fields\":{"); }
+        if self.json { self.key(b"fields"); self.byte(b'{'); }
         fields.visit(self);
         if self.json { self.byte(b'}'); }
     }
@@ -474,13 +514,23 @@ impl Line {
 impl Visit for Line {
     fn record(&mut self, field: &Field) {
         if let Value::Empty = field.value { return; }
+        if self.standard && !self.json {
+            self.standard_field(field);
+            return;
+        }
         if self.json {
             if !self.first { self.byte(b','); }
         } else { self.byte(b' '); }
         self.first = false;
         self.quoted(&field.name);
         if self.json { self.byte(b':'); } else { self.byte(b'='); }
-        match &field.value {
+        self.value(&field.value);
+    }
+}
+
+impl Line {
+    fn value(&mut self, value: &Value) {
+        match value {
             Value::Empty => {},
             Value::Bool(v) => if *v { self.raw(b"true"); } else { self.raw(b"false"); },
             Value::U64(v) => self.unsigned(*v),
@@ -500,3 +550,6 @@ impl Visit for Line {
         }
     }
 }
+
+mod standard;
+pub use standard::{Stdout, fmt, layer, try_init, init};
