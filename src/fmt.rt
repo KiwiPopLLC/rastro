@@ -3,6 +3,10 @@
 use crate::{Field, Fields, LevelFilter, Metadata, Span, Text, Value, Visit};
 use crate::subscriber::{Error, Notification, Parent};
 
+pub mod time;
+use time::{Timer, FormatTime};
+use core::Option::{None, Some};
+
 pub trait Writer {
     fn write<const N: usize>(&mut self, bytes: &[u8; N], len: usize) -> Result<(), Error>;
 }
@@ -64,6 +68,7 @@ enum Context { Empty, Live(Span, Text, Fields) }
 #[derive(Drop)]
 pub struct Subscriber<W> {
     writer: W,
+    timer: core::Option<Timer>,
     json: bool,
     target: bool,
     show_level: bool,
@@ -77,11 +82,13 @@ pub struct Subscriber<W> {
 
 impl<W: Writer> Subscriber<W> {
     pub fn new(writer: W) -> Subscriber<W> {
-        Subscriber { writer, json: false, target: true, show_level: true,
+        Subscriber { writer, timer: None, json: false, target: true, show_level: true,
             flatten: false, current: false, list: false, contexts: [Context::Empty; 8],
             spans: FmtSpan::NONE, level: LevelFilter::TRACE }
     }
 
+    pub fn with_timer(mut self, timer: Timer) -> Self { self.timer = Some(timer); self }
+    pub fn without_time(mut self) -> Self { self.timer = None; self }
     pub fn json(mut self) -> Subscriber<W> { self.json = true; self }
     pub fn compact(mut self) -> Subscriber<W> { self.json = false; self }
     pub fn with_level(mut self, yes: bool) -> Subscriber<W> { self.show_level = yes; self }
@@ -188,7 +195,11 @@ impl<W: Writer> Subscriber<W> {
     }
 
     fn write_line(&mut self, note: &Notification) -> Result<(), Error> {
-        let mut line = Line {
+        let stamp = match &self.timer {
+            Some(timer) => match timer.format_time() { Ok(t) => Some(t), Err(e) => return Err(e) },
+            None => None,
+        };
+        let mut line = Line { stamp,
             storage: Buffer::<8192>::new(), full: false, json: self.json, first: true,
         };
         match note {
@@ -235,7 +246,7 @@ impl<W: Writer> Subscriber<W> {
 // Six fields with 48-byte names and values plus metadata fit even when
 // every input byte is escaped to six ASCII bytes.
 #[derive(Drop)]
-struct Line { storage: Buffer<8192>, full: bool, json: bool, first: bool }
+struct Line { stamp: core::Option<Text>, storage: Buffer<8192>, full: bool, json: bool, first: bool }
 
 // Return the width of one well-formed non-ASCII scalar, or zero at an
 // invalid byte. Reject overlong sequences, surrogates and values above U+10FFFF.
@@ -338,7 +349,14 @@ impl Line {
     }
 
     fn begin<const N: usize>(&mut self, kind: &[u8; N]) {
-        if self.json { self.raw(b"{\"kind\":\""); }
+        if self.json { self.byte(b'{'); }
+        if let Some(stamp) = &self.stamp {
+            let value = *stamp;
+            if self.json { self.raw(b"\"timestamp\":"); } else { self.raw(b"timestamp="); }
+            self.quoted(&value);
+            self.byte(if self.json { b',' } else { b' ' });
+        }
+        if self.json { self.raw(b"\"kind\":\""); }
         self.raw(kind);
         if self.json { self.byte(b'"'); }
     }

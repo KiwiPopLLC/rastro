@@ -83,6 +83,8 @@ fn failed_exit() -> u8 {
 }
 
 pub fn run() -> u8 {
+    let code = timers();
+    if code != 0 { return code; }
     let rc = wide();
     if rc != 0 { return rc; }
     let scope = contexts();
@@ -186,5 +188,45 @@ fn wide() -> u8 {
         b"{\"kind\":\"event\",\"level\":\"INFO\",\"target\":\"api\",\"name\":\"wide\",\"fields\":{\"wide\":\"340282366920938463463374607431768211455\",\"low\":\"-170141183460469231731687303715884105728\",\"raw\":\"[00 01 ff]\"}}\n") {
         return 223;
     }
+    0
+}
+
+use rastro::fmt::time::{Timer, FormatTime, time, uptime};
+
+fn epoch() -> u64 { 0 }
+fn leap_day() -> u64 { 951782400123456789 }
+fn century() -> u64 { 4107542400000000000 }
+fn last() -> u64 { 18446744073709551615 }
+fn fixed() -> Result<Text, Error> { Text::new(b"test-01") }
+fn failure() -> Result<Text, Error> { Err(Error::Rejected) }
+
+fn check_time<const N: usize>(t: Timer, expected: &[u8; N]) -> bool {
+    match t.format_time() { Ok(v) => v.is(expected), _ => false }
+}
+
+fn timers() -> u8 {
+    if !check_time(time(epoch), b"1970-01-01T00:00:00.000000Z") { return 131; }
+    if !check_time(time(leap_day), b"2000-02-29T00:00:00.123456Z") { return 132; }
+    if !check_time(time(century), b"2100-03-01T00:00:00.000000Z") { return 133; }
+    if !check_time(time(last), b"2554-07-21T23:34:33.709551Z") { return 134; }
+    if !check_time(uptime(leap_day), b"   0.000000000s") { return 135; }
+    if !check_time(Timer::Uptime(leap_day, 951782398000000000), b"   2.123456789s") { return 136; }
+    let mut timed = Dispatch::new(Subscriber::new(Buffer::<192>::new()).json()
+        .with_timer(Timer::Custom(fixed)).with_target(false));
+    if let Err(_) = rastro::info!(timed, b"api", b"response", Fields::new()) { return 137; }
+    if !equal(timed.subscriber().writer(),
+        b"{\"timestamp\":\"test-01\",\"kind\":\"event\",\"level\":\"INFO\",\"name\":\"response\",\"fields\":{}}\n") {
+        return 138;
+    }
+    let mut bad = Dispatch::new(Subscriber::new(Buffer::<128>::new()).with_timer(Timer::Custom(failure))
+        .with_max_level(LevelFilter::INFO));
+    match rastro::debug!(bad, b"api", b"skip", Fields::new()) { Ok(false) => {}, _ => return 139 }
+    match rastro::info!(bad, b"api", b"test", Fields::new()) { Err(Error::Rejected) => {}, _ => return 140 }
+    if bad.subscriber().writer().len() != 0 { return 141; }
+    let mut plain = Dispatch::new(Subscriber::new(Buffer::<128>::new()).json()
+        .with_timer(Timer::Custom(failure)).without_time().with_target(false));
+    if let Err(_) = rastro::info!(plain, b"api", b"response", Fields::new()) { return 142; }
+    if !equal(plain.subscriber().writer(),
+        b"{\"kind\":\"event\",\"level\":\"INFO\",\"name\":\"response\",\"fields\":{}}\n") { return 143; }
     0
 }

@@ -294,7 +294,7 @@ lexical order, and omits the default.
 
 Rastro keeps these span objects opt-in for compatibility. It retains
 `kind`, event `name` and the numeric trace and span IDs. JSON field order
-follows insertion order and the formatter does not add timestamps.
+follows insertion order and the formatter omits timestamps by default.
 
 ### Environment filters
 
@@ -362,3 +362,18 @@ static tracing callsite, the iterator omits names without a recorded value.
 Metadata exposes `target()`, `name()` and `level()` alongside its public
 fields. Level directives accept unsigned numeric spellings with a plus
 or leading zeros, including `api=+04`. See [the field tests](tests/structured.rt).
+
+### Timestamp formatting
+
+`Subscriber::with_timer` accepts a `fmt::time::Timer`. Use
+`fmt::time::time(clock)` with a function returning u64 Unix nanoseconds
+for UTC with six fractional digits. The supported range starts in 1970
+and ends in 2554. Use `fmt::time::uptime(clock)` with a monotonic
+nanosecond clock to capture an epoch and print elapsed seconds with
+nine fractional digits. A backwards reading returns Error::Rejected.
+
+Applications supply the clock to keep the core independent of the OS.
+`Timer::Custom` accepts a function returning Result<Text, Error>.
+JSON and compact records escape the result. The clock runs once per
+emitted line and a failed clock writes nothing. `without_time()` removes
+the timer. See [the output tests](tests/output.rt).
