@@ -1,3 +1,4 @@
+mod multifield;
 mod environment;
 mod defaults;
 mod layers;
@@ -52,6 +53,7 @@ fn main() -> u8 {
     if !debug.equals(rastro::Level::DEBUG) || debug.as_str().len() != 5 { return 204; }
     let filter = match rastro::LevelFilter::from_str(b"+003") { Ok(f) => f, Err(_) => return 205 };
     if filter.enabled(debug) || !filter.enabled(rastro::Level::INFO) { return 206; }
+    let result = multifield::run(); if result != 0 { return result; }
     let result = layers::run();
     if result != 0 { return result; }
     let mut first = Memory::<3>::new();

@@ -1,0 +1,144 @@
+//! EnvFilter::try_new parses a list. Only Directive parses inner commas.
+use rastro::{Dispatch, EnvFilter, Fields, Level, Registry, Span, Value};
+use rastro::filter::{Directive, ParseErrorKind};
+use rastro::layer::SubscriberExt;
+
+pub fn run() -> u8 {
+    let input = b"api[request{user=4,ready=true,tag}]=debug";
+    if let Ok(_) = EnvFilter::try_new(input) { return 1; }
+    let directive = match Directive::from_str(input) { Ok(v) => v, _ => return 2 };
+    let filter = match EnvFilter::new(b"off").add_directive(directive) { Ok(v) => v, _ => return 3 };
+    match filter.max_level_hint() {
+        core::Option::Some(v) => if !v.enabled(Level::TRACE) { return 4; }, _ => return 5,
+    }
+    let mut d = Dispatch::new(Registry::<32>::new().with(filter));
+    let id = Span::request(74);
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"user", Value::U64(4)) { return 6; }
+    if let Err(_) = fields.declare(b"ready") { return 7; }
+    match rastro::info_span!(d, id, b"api::v1", b"request", fields) { Ok(false) => {}, _ => return 8 }
+    if let Err(_) = fields.declare(b"tag") { return 9; }
+    match rastro::info_span!(d, id, b"web", b"request", fields) { Ok(false) => {}, _ => return 10 }
+    match rastro::info_span!(d, id, b"api::v1", b"request", fields) { Ok(true) => {}, _ => return 11 }
+    if let Err(_) = d.enter(id) { return 12; }
+    match rastro::debug!(d, b"db", b"start", Fields::new()) { Ok(false) => {}, _ => return 13 }
+    let mut changed = Fields::new();
+    if let Err(_) = changed.record(b"user", Value::U64(5)) { return 14; }
+    if let Err(_) = d.record(id, changed) { return 15; }
+    let mut ready = Fields::new();
+    if let Err(_) = ready.record(b"ready", Value::Bool(true)) { return 16; }
+    if let Err(_) = d.record(id, ready) { return 17; }
+    match rastro::debug!(d, b"db", b"same entry", Fields::new()) { Ok(false) => {}, _ => return 18 }
+    if let Err(_) = d.enter(id) { return 19; }
+    match rastro::debug!(d, b"db", b"nested", Fields::new()) { Ok(true) => {}, _ => return 20 }
+    if let Err(_) = d.exit(id) { return 21; }
+    match rastro::debug!(d, b"db", b"outer", Fields::new()) { Ok(false) => {}, _ => return 22 }
+    if let Err(_) = d.exit(id) { return 23; }
+    if let Err(_) = d.enter(id) { return 24; }
+    match rastro::debug!(d, b"db", b"later", Fields::new()) { Ok(true) => {}, _ => return 25 }
+    if let Err(_) = d.exit(id) { return 26; }
+    if let Err(_) = d.try_close(id) { return 27; }
+    // Reusing the identifier must not resurrect matches from the old span.
+    match rastro::info_span!(d, id, b"api::v1", b"request", fields) { Ok(true) => {}, _ => return 28 }
+    if let Err(_) = d.enter(id) { return 29; }
+    match rastro::debug!(d, b"db", b"new", Fields::new()) { Ok(false) => {}, _ => return 30 }
+    if let Err(_) = d.exit(id) { return 31; }
+    if let Err(_) = d.try_close(id) { return 32; }
+    let rc = typed(); if rc != 0 { return rc; }
+    let rc = presence(); if rc != 0 { return rc; }
+    limits()
+}
+
+fn presence() -> u8 {
+    let dir = match Directive::from_str(b"api[{user,ready}]=debug") { Ok(v) => v, _ => return 33 };
+    let filter = match EnvFilter::new(b"off").add_directive(dir) { Ok(v) => v, _ => return 34 };
+    match filter.max_level_hint() {
+        core::Option::Some(v) => if !v.enabled(Level::DEBUG) || v.enabled(Level::TRACE) { return 35; },
+        _ => return 36,
+    }
+    let mut d = Dispatch::new(Registry::<12>::new().with(filter));
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"user", Value::U64(4)) { return 37; }
+    match rastro::debug!(d, b"api", b"miss", fields) { Ok(false) => {}, _ => return 38 }
+    if let Err(_) = fields.record(b"ready", Value::Bool(true)) { return 39; }
+    match rastro::debug!(d, b"api", b"hit", fields) { Ok(true) => {}, _ => return 40 }
+    match rastro::debug!(d, b"web", b"miss", fields) { Ok(false) => {}, _ => return 41 }
+    let id = Span::request(75);
+    match rastro::info_span!(d, id, b"api", b"request", fields) { Ok(true) => {}, _ => return 42 }
+    if let Err(_) = d.enter(id) { return 43; }
+    match rastro::debug!(d, b"web", b"unrelated", Fields::new()) { Ok(false) => {}, _ => return 44 }
+    if let Err(_) = d.exit(id) { return 45; }
+    if let Err(_) = d.try_close(id) { return 46; }
+    0
+}
+
+fn limits() -> u8 {
+    if let Ok(_) = Directive::from_str(b"[request{user=4,}]=debug") { return 47; }
+    if let Ok(_) = Directive::from_str(b"[request{user=4,,tag}]=debug") { return 48; }
+    if let Ok(_) = Directive::from_str(b"[request{user=,tag}]=debug") { return 49; }
+    match Directive::from_str(b"[{a,b,c,d,e,f,g}]=info") {
+        Err(e) => match e.kind { ParseErrorKind::TooMany => if e.offset != 14 { return 50; }, _ => return 51 },
+        _ => return 52,
+    }
+    let dir = match Directive::from_str(b"[work{a,b,c,d,e,f=1}]=trace") { Ok(v) => v, _ => return 53 };
+    let filter = match EnvFilter::new(b"off").add_directive(dir) { Ok(v) => v, _ => return 54 };
+    let mut d = Dispatch::new(Registry::<12>::new().with(filter));
+    let mut fields = Fields::new();
+    let mut i = 0u8;
+    while i < 6 {
+        if let Err(_) = fields.declare(&[b'a' + i]) { return 55; }
+        i += 1;
+    }
+    let id = Span::request(76);
+    match rastro::info_span!(d, id, b"api", b"work", fields) { Ok(true) => {}, _ => return 56 }
+    if let Err(_) = d.enter(id) { return 57; }
+    match rastro::trace!(d, b"db", b"first", Fields::new()) { Ok(false) => {}, _ => return 58 }
+    if let Err(_) = d.exit(id) { return 59; }
+    let mut patch = Fields::new();
+    if let Err(_) = patch.record(b"f", Value::U64(1)) { return 60; }
+    if let Err(_) = d.record(id, patch) { return 61; }
+    if let Err(_) = d.enter(id) { return 62; }
+    match rastro::trace!(d, b"db", b"last", Fields::new()) { Ok(true) => {}, _ => return 63 }
+    if let Err(_) = d.exit(id) { return 64; }
+    if let Err(_) = d.try_close(id) { return 65; }
+    0
+}
+
+fn compare<const N: usize>(input: &[u8; N], x: Value, expected: bool) -> bool {
+    let dir = match Directive::from_str(input) { Ok(v) => v, _ => return false };
+    let filter = match EnvFilter::new(b"off").add_directive(dir) { Ok(v) => v, _ => return false };
+    let mut d = Dispatch::new(Registry::<6>::new().with(filter));
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"flag", Value::Bool(true)) { return false; }
+    if let Err(_) = fields.record(b"x", x) { return false; }
+    let id = Span::request(77);
+    match rastro::info_span!(d, id, b"api", b"work", fields) { Ok(true) => {}, _ => return false }
+    if let Err(_) = d.enter(id) { return false; }
+    match rastro::debug!(d, b"db", b"query", Fields::new()) { Ok(v) => if v != expected { return false; }, _ => return false }
+    if let Err(_) = d.exit(id) { return false; }
+    if let Err(_) = d.try_close(id) { return false; }
+    true
+}
+
+fn typed() -> u8 {
+    let four = match rastro::Text::new(b"4") { Ok(t) => t, _ => return 66 };
+    let yes = match rastro::Text::new(b"true") { Ok(t) => t, _ => return 67 };
+    let blue = match rastro::Text::new(b"blue") { Ok(t) => t, _ => return 68 };
+    let min = -9223372036854775807isize - 1;
+    if !compare(b"[work{flag=true,x=4}]=debug", Value::Text(four), false) { return 69; }
+    if !compare(b"[work{flag=true,x=true}]=debug", Value::Text(yes), false) { return 70; }
+    if !compare(b"[work{flag=true,x=true}]=debug", Value::Bool(true), true) { return 71; }
+    if !compare(b"[work{flag=true,x=+004}]=debug", Value::U64(4), true) { return 72; }
+    if !compare(b"[work{flag=true,x=4}]=debug", Value::Signed(4), true) { return 73; }
+    if !compare(b"[work{flag=true,x=-004}]=debug", Value::Signed(-4), true) { return 74; }
+    if !compare(b"[work{flag=true,x=-0}]=debug", Value::Signed(0), true) { return 75; }
+    if !compare(b"[work{flag=true,x=-0}]=debug", Value::U64(0), false) { return 76; }
+    if !compare(b"[work{flag=true,x=18446744073709551615}]=debug", Value::U64(18446744073709551615), true) { return 77; }
+    if !compare(b"[work{flag=true,x=-9223372036854775808}]=debug", Value::Signed(min), true) { return 78; }
+    if !compare(b"[work{flag=true,x=18446744073709551616}]=debug", Value::U64(0), false) { return 79; }
+    if !compare(b"[work{flag=true,x=-9223372036854775809}]=debug", Value::Signed(min), false) { return 80; }
+    if !compare(b"[work{flag=true,x=blue}]=debug", Value::Text(blue), true) { return 81; }
+    if !compare(b"[work{flag=true,x=4,x=5}]=debug", Value::U64(4), false) { return 82; }
+    if !compare(b"[work{flag=true,x=4,x=5}]=debug", Value::U64(5), true) { return 83; }
+    0
+}

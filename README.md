@@ -174,14 +174,41 @@ is entered. Inside a span named `child`, trace events are also enabled.
 The dispatch checks all active spans, including repeated entries, and
 restores the previous scope on exit even if the subscriber rejects it.
 A span name is an exact match of up to 48 printable ASCII bytes excluding
-brackets, braces, comma and equals. A directive can require one field, as in
-`[request{user}]=info`, or one literal value, as in
-`api[request{user=4}]=debug` or `[{ready=true}]=trace`. The field must
-be present on registration. Values support exact text, booleans and
-canonical decimal U64 and Signed values. Regex and multiple fields in
-one selector are unsupported. A matching record stays matched for the
-span lifetime and takes effect on the next entry. Nested entries
-restore the previous filter on exit.
+brackets, braces, comma and equals. A directive can require field names, as in
+`[request{user}]=info`, or literal values, as in
+`api[request{user=4}]=debug` or `[{ready=true}]=trace`.
+
+For multiple conditions use [a single directive](https://github.com/tokio-rs/tracing/blob/c98e3b8/tracing-subscriber/src/filter/env/directive.rs)
+and add it to a filter. Like tracing-subscriber 0.3.24, the list parser
+in `EnvFilter::try_new` splits on every comma, including those inside
+braces. The same restriction applies to environment strings.
+
+```rattle
+use rastro::EnvFilter;
+use rastro::filter::Directive;
+
+let rule = match Directive::from_str(b"api[request{user=4,ready=true,tag}]=debug") {
+    Ok(v) => v, Err(_) => return 1,
+};
+let filter = match EnvFilter::new(b"off").add_directive(rule) {
+    Ok(v) => v, Err(_) => return 2,
+};
+```
+
+All three fields must be declared when the span is registered. Use
+`field::Empty` to reserve a name. The example requires a matching user
+and readiness value, but only the presence of `tag`. Each value can
+match in a different record. A match lasts until the span closes, even
+if the value changes. Each entry captures the matches at that point.
+Nested entries restore the previous filter on exit.
+
+Selectors accept up to six distinct fields. A seventh yields
+`ParseErrorKind::TooMany` at its byte offset. If a field is repeated,
+the last value test for that field wins. Booleans and decimal integers
+are typed. For example, `user=+004` matches unsigned or signed 4 and
+excludes the text `"4"`. Negative values including `-0` require a signed
+field. Text matching is exact. Regex, floating-point and 128-bit value
+filters remain unsupported. See the [multi-field tests](tests/multifield.rt).
 
 Use `Dispatch::span_enabled` to check registration and `Dispatch::enabled`
 for events in context. Calling `EnvFilter::enabled` directly checks only
@@ -381,8 +408,10 @@ the timer. See [the output tests](tests/output.rt).
 A presence selector without a span name also applies directly to events.
 For example, `off,api[{user}]=debug` admits DEBUG and higher events from
 targets starting with `api` when they include `user`. Conversely,
-`debug,api[{user}]=off` suppresses those events. A selector with a value
-such as `[{user=4}]=debug` still needs matching span context.
+`debug,api[{user}]=off` suppresses those events. When added through
+`add_directive`, a nameless presence rule such as `api[{user,ready}]=debug`
+only filters metadata and events. Entering a matching span does not
+enable unrelated targets. A selector with a value such as `[{user=4}]=debug` still needs matching span context.
 
 Rastro builds fields at runtime. For a possible presence match,
 `Dispatch::enabled` permits evaluating the payload. The
