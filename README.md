@@ -149,8 +149,16 @@ requires a live registration. With `entered` and `instrument`, disabled
 handles skip span entry and exit while still forwarding events to the
 selected dispatch.
 
-These defaults require a single-threaded process. The bootstrap core
-has no thread-local storage. The [default tests](tests/defaults.rt)
+Scoped subscribers, recursion checks and span stacks use native
+thread-local storage from the sibling Rokio bootstrap core. Each worker
+starts without a default. Use `with_default` or `set_default` on that
+worker. Keep guards on the installing thread and drop them before the
+worker returns. A global subscriber may hold non-shareable state, so
+the fallback is available only on the main thread. Trying to install
+one on a worker returns `WrongThread`. The installation flag reported by
+`has_been_set` is atomic and shared across threads.
+
+The [default tests](tests/defaults.rt)
 cover nested callbacks, filter and sink failures, recursion, interleaved
 futures, cancellation and one-time global installation. The
 [guard tests](tests/guards.rt) cover disabled dispatch, subscriber
@@ -573,15 +581,14 @@ return errors.
 `fmt::try_init()` loads `RUST_LOG` using `EnvFilter::from_default_env()`,
 falling back to ERROR. Both `init()` and `try_init()` return a Result.
 A second installation returns `TryInitError::AlreadySet` and preserves
-the first global subscriber. All installations share the single-threaded
-global dispatch. No Rust log bridge is installed.
+the first global subscriber. Global installation is main-thread only.
+No Rust log bridge is installed.
 
 Standard output uses the `message` field as the human-readable message.
 The event metadata name remains available to filters. Full, compact,
 pretty and JSON formats include span context. `FmtSpan::FULL` emits
 new, enter, exit and close messages. This implementation omits busy and
-idle duration measurements, thread metadata and automatic caller
-locations. Pretty styling, control-character escaping and explicit
+idle duration measurements and automatic caller locations. Pretty styling, control-character escaping and explicit
 location placement can differ from Rust. A formatted line is limited
 to 8192 bytes. The existing `fmt::Subscriber::new(writer)` keeps the
 original structured format and its original defaults.
@@ -590,3 +597,20 @@ The [standard formatter checks](tests/standard.rt) use the `crates-fmt`
 manifest. Run without arguments for formatting and registry checks or
 with an extra argument to exercise fresh global initialization using
 the current environment.
+
+### Thread names and IDs
+
+`rastro::fmt().with_thread_names(true).with_thread_ids(true)` adds
+the native thread to each record. Both settings default to false and
+survive writer changes and environment filtering. The main thread is
+`main` with ID 1. Worker IDs start at 2 and follow first use, which
+can differ from Rust's thread creation order. Async tasks on the same
+thread share an ID. The bootstrap runtime does not name its workers.
+
+Full and compact text use padded IDs such as `ThreadId(02)`. Pretty
+output places the thread after the optional source location. JSON uses
+`threadName` and `threadId`. With names alone, an unnamed worker falls
+back to its ID in full, compact and JSON output. With both settings,
+JSON omits the missing name. The [worker tests](tests/threads.rt)
+exercise two concurrent worker scopes, a reused pool thread and
+independent main-thread dispatch.

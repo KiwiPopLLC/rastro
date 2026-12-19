@@ -1,4 +1,5 @@
 //! Structured tracing with explicit span ownership and optional scoped defaults.
+mod thread;
 
 #[derive(Copy, Drop)]
 pub struct Span {

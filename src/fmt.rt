@@ -84,6 +84,8 @@ pub struct Subscriber<W> {
     json: bool,
     target: bool,
     show_level: bool,
+    thread_ids: bool,
+    thread_names: bool,
     file: bool,
     line_number: bool,
     flatten: bool,
@@ -98,7 +100,7 @@ pub struct Subscriber<W> {
 
 impl<W: Writer> Subscriber<W> {
     pub fn new(writer: W) -> Subscriber<W> {
-        Subscriber { standard: false, pretty: false, compact: false, ansi: false, writer, timer: None, json: false, target: true, show_level: true, file: false, line_number: false,
+        Subscriber { standard: false, pretty: false, compact: false, ansi: false, writer, timer: None, json: false, target: true, show_level: true, thread_ids: false, thread_names: false, file: false, line_number: false,
             flatten: false, current: false, list: false, contexts: [Context::Empty; 8], entered: [Parent::Root; 8], depth: 0,
             spans: FmtSpan::NONE, level: LevelFilter::TRACE }
     }
@@ -119,6 +121,7 @@ impl<W: Writer> Subscriber<W> {
         Subscriber {
             standard: self.standard, pretty: self.pretty, compact: self.compact, ansi: self.ansi,
             writer, timer: self.timer, json: self.json, target: self.target, show_level: self.show_level,
+            thread_ids: self.thread_ids, thread_names: self.thread_names,
             file: self.file, line_number: self.line_number, flatten: self.flatten, current: self.current,
             list: self.list, contexts: self.contexts, entered: self.entered, depth: self.depth, spans: self.spans, level: self.level,
         }
@@ -141,6 +144,8 @@ impl<W: Writer> Subscriber<W> {
     pub fn pretty(mut self) -> Self {
         self.standard = true;
         self.pretty = true;
+        self.file = true;
+        self.line_number = true;
         self.compact = false;
         self.json = false;
         self
@@ -153,6 +158,8 @@ impl<W: Writer> Subscriber<W> {
     }
     pub fn with_file(mut self, yes: bool) -> Self { self.file = yes; self }
     pub fn with_line_number(mut self, yes: bool) -> Self { self.line_number = yes; self }
+    pub fn with_thread_ids(mut self, yes: bool) -> Self { self.thread_ids = yes; self }
+    pub fn with_thread_names(mut self, yes: bool) -> Self { self.thread_names = yes; self }
     pub fn with_level(mut self, yes: bool) -> Subscriber<W> { self.show_level = yes; self }
     pub fn flatten_event(mut self, yes: bool) -> Subscriber<W> { self.flatten = yes; self }
     pub fn with_current_span(mut self, yes: bool) -> Subscriber<W> { self.current = yes; self }
@@ -312,6 +319,7 @@ impl<W: Writer> Subscriber<W> {
                 }
             },
         }
+        if !self.standard { self.thread_fields(&mut line); }
         if self.json { line.byte(b'}'); }
         line.byte(b'\n');
         if line.full { return Err(Error::Full); }

@@ -1,5 +1,5 @@
-//! Defaults for a single-threaded program. A synchronous scope or an
-//! individual future poll can override the process-wide fallback.
+//! Thread-local scoped defaults. The process-wide installation is owned
+//! by the main thread because subscribers need not support shared access.
 use core::{mem, UnsafeCell};
 pub use crate::Dispatch;
 use crate::{Metadata, Fields, Span};
@@ -25,19 +25,31 @@ enum Slot {
     Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent, fn(*mut u8, Span) -> core::Option<(Metadata, crate::field::FieldSet)>),
 }
 
+#[derive(Copy, Drop)]
 struct State {
-    global: Slot, local: Slot, busy: bool, installed: bool,
+    global: Slot, local: Slot, busy: bool,
     head: *mut Node, depth: usize,
 }
-static STATE: UnsafeCell<State> = UnsafeCell::new(State {
-    head: 0 as *mut Node, depth: 0,
-    global: Slot::Empty, local: Slot::Empty, busy: false, installed: false,
-});
+#[thread_local]
+static LOCAL: core::ThreadLocal<State>;
+static INSTALLED: UnsafeCell<u32> = UnsafeCell::new(0);
+
+fn local() -> *mut State {
+    // No pointer to this record is sent to a different thread or retained
+    // across a suspension. Owned nodes are released by their local guards.
+    unsafe { LOCAL.get_or_init(State {
+        head: 0 as *mut Node, depth: 0,
+        global: Slot::Empty, local: Slot::Empty, busy: false,
+    }) }
+}
+
+fn mark_installed() {
+    unsafe { core::worker::store(INSTALLED.get(), 1u32); }
+}
 
 /// Remains true after the first scoped or global dispatch is installed.
 pub fn has_been_set() -> bool {
-    // As with acquire, STATE is confined to the single runtime thread.
-    unsafe { (*STATE.get()).installed }
+    unsafe { core::worker::load(INSTALLED.get()) != 0 }
 }
 
 fn handle<S: Subscriber>(ptr: *mut u8, action: Action) -> Result<bool, Error> {
@@ -118,7 +130,7 @@ fn destroy<S: Subscriber + Drop>(node: *mut Node) {
     }
 }
 
-/// Install an owned default on this single driver until the guard drops.
+/// Install an owned default on this thread until the guard drops.
 /// Use with_default for temporary borrows or WithSubscriber across awaits.
 pub fn set_default<S: Subscriber + Drop + 'static>(
     dispatch: Dispatch<S>,
@@ -130,15 +142,15 @@ pub fn set_default<S: Subscriber + Drop + 'static>(
     let bytes = ((size + 4095) / 4096) * 4096;
     let p = unsafe { mem::map_pages(bytes) } as *mut Owned<S>;
     if mem::addr(p) == 0 { return Err(SetGlobalDefaultError::Storage); }
-    // Initialize privately, then publish. No callbacks while STATE is borrowed.
+    // Initialize privately, then publish. No callbacks while the slot is borrowed.
     unsafe {
-        let state = &mut *STATE.get();
+        let state = &mut *local();
         let node = Node { next: state.head, depth: state.depth, slot: Slot::Empty,
             active: false, linked: true, destroy: destroy::<S> };
         mem::store(p, Owned { node, dispatch });
         (*p).node.slot = bind(&raw mut (*p).dispatch);
         state.head = p as *mut Node;
-        state.installed = true;
+        mark_installed();
     }
     Ok(DefaultGuard { node: p as *mut Node })
 }
@@ -149,8 +161,11 @@ impl Drop for DefaultGuard {
         // Guards can be moved and dropped out of order. Unlink this exact
         // entry before running user Drop, which may itself emit events.
         unsafe {
-            let mut link = &raw mut (*STATE.get()).head;
+            let mut link = &raw mut (*local()).head;
             while mem::addr(*link) != mem::addr(node) {
+                // Never follow a null link if unsafe code sent a local
+                // guard to a worker. Only its owner may unlink the node.
+                if mem::addr(*link) == 0 { return; }
                 link = &raw mut (**link).next;
             }
             *link = (*node).next;
@@ -218,7 +233,7 @@ impl Drop for Current {
         // The slot's last call has returned. A guard dropped by that call
         // deferred destruction to us. Release the recursion lock first.
         unsafe {
-            (*STATE.get()).busy = false;
+            (*local()).busy = false;
             let node = self.owner;
             if mem::addr(node) != 0 {
                 (*node).active = false;
@@ -232,7 +247,7 @@ impl Drop for Current {
 }
 
 fn acquire() -> Current {
-    let state = unsafe { &mut *STATE.get() };
+    let state = unsafe { &mut *local() };
     let mut view = Current { slot: Slot::Empty, owner: 0 as *mut Node };
     if state.busy { return view; }
     let node = state.head;
@@ -257,7 +272,7 @@ pub fn get_default<R>(f: fn(&mut Current) -> R) -> R {
 }
 
 pub fn get_current<R>(f: fn(&mut Current) -> R) -> core::Option<R> {
-    if unsafe { (*STATE.get()).busy } { return core::Option::None; }
+    if unsafe { (*local()).busy } { return core::Option::None; }
     core::Option::Some(get_default(f))
 }
 
@@ -297,13 +312,15 @@ pub fn record_follows_from(span: Span, prior: Span) -> Result<bool, Error> {
 pub fn try_close(span: Span) -> Result<bool, Error> { send(Action::Close(span)) }
 
 #[derive(Copy, Drop)]
-pub enum SetGlobalDefaultError { AlreadySet, Storage }
+pub enum SetGlobalDefaultError { AlreadySet, Storage, WrongThread }
 
 /// Install once. The process owns this dispatch until termination.
 pub fn set_global_default<S: Subscriber + Drop + 'static>(
     dispatch: Dispatch<S>
 ) -> Result<(), SetGlobalDefaultError> {
-    if let Slot::Bound(_, _, _, _) = unsafe { (*STATE.get()).global } {
+    // A non-shareable subscriber must stay on the installing thread.
+    if crate::thread::id() != 1 { return Err(SetGlobalDefaultError::WrongThread); }
+    if let Slot::Bound(_, _, _, _) = unsafe { (*local()).global } {
         return Err(SetGlobalDefaultError::AlreadySet);
     }
     let size = mem::size_of::<Dispatch<S>>();
@@ -317,8 +334,8 @@ pub fn set_global_default<S: Subscriber + Drop + 'static>(
     if mem::addr(ptr) == 0 { return Err(SetGlobalDefaultError::Storage); }
     unsafe {
         mem::store(ptr, dispatch);
-        (*STATE.get()).global = bind(ptr);
-        (*STATE.get()).installed = true;
+        (*local()).global = bind(ptr);
+        mark_installed();
     }
     Ok(())
 }
@@ -329,10 +346,10 @@ pub fn set_global_default<S: Subscriber + Drop + 'static>(
 pub(crate) struct Scope { previous: Slot }
 
 pub(crate) unsafe fn scope<S: Subscriber>(dispatch: &mut Dispatch<S>) -> Scope {
-    let state = unsafe { &mut *STATE.get() };
+    let state = unsafe { &mut *local() };
     let previous = state.local;
     state.depth += 1;
-    state.installed = true;
+    mark_installed();
     state.local = bind(&raw mut *dispatch);
     Scope { previous }
 }
@@ -342,7 +359,7 @@ impl Drop for Scope {
         // A guard may outlive a borrowed callback or poll. Move surviving
         // entries to the enclosing depth before the borrow ends.
         unsafe {
-            let state = &mut *STATE.get();
+            let state = &mut *local();
             state.local = self.previous;
             state.depth -= 1;
             let mut node = state.head;

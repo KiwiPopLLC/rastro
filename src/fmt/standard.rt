@@ -130,6 +130,20 @@ impl Line {
         self.byte(b' ');
     }
 
+    fn thread_id(&mut self, id: u64, pad: bool) {
+        self.raw(b"ThreadId(");
+        if pad && id < 10 { self.byte(48); }
+        self.unsigned(id);
+        self.byte(41);
+    }
+
+    fn location_label<const N: usize>(&mut self, name: &[u8; N]) {
+        self.style(b"\x1b[2;3m");
+        self.raw(name);
+        self.reset();
+        self.byte(32);
+    }
+
     fn colon(&mut self) {
         self.style(b"\x1b[2m");
         self.byte(b':');
@@ -138,6 +152,41 @@ impl Line {
 }
 
 impl<W: Writer> Subscriber<W> {
+    pub(super) fn thread_fields(&self, line: &mut Line) {
+        if !self.thread_ids && !self.thread_names { return; }
+        let id = crate::thread::id();
+        if self.thread_names {
+            if id == 1 {
+                line.key(b"threadName");
+                line.raw(b"\"main\"");
+            } else if !self.thread_ids {
+                line.key(b"threadName");
+                line.byte(34);
+                line.thread_id(id, false);
+                line.byte(34);
+            }
+        }
+        if self.thread_ids {
+            line.key(b"threadId");
+            line.byte(34);
+            line.thread_id(id, false);
+            line.byte(34);
+        }
+    }
+
+    fn thread_label(&self, line: &mut Line) {
+        if !self.thread_ids && !self.thread_names { return; }
+        let id = crate::thread::id();
+        if self.thread_names && id == 1 {
+            line.raw(b"main");
+            if !self.pretty || self.thread_ids { line.byte(32); }
+        }
+        if self.thread_ids || (id != 1 && !self.pretty) {
+            line.thread_id(id, !self.pretty);
+            if !self.pretty { line.byte(32); }
+        }
+    }
+
     fn standard_json(&self, line: &mut Line, event: &Event) {
         let meta = &event.metadata;
         line.byte(b'{');
@@ -155,6 +204,7 @@ impl<W: Writer> Subscriber<W> {
             if let Some(n) = meta.line() { line.number(b"line_number", n as u64); }
         }
         self.scope(line, event);
+        self.thread_fields(line);
     }
 
     pub(super) fn standard_event(&self, line: &mut Line, event: &Event) {
@@ -168,6 +218,7 @@ impl<W: Writer> Subscriber<W> {
             line.byte(b' ');
         }
         if self.show_level { line.label(meta.level); }
+        if !self.pretty { self.thread_label(line); }
         let mut path = [0usize; 8];
         let mut n = 0usize;
         if let Parent::Span(s) = event.parent {
@@ -203,22 +254,58 @@ impl<W: Writer> Subscriber<W> {
             }
             line.byte(b' ');
         }
+        let mut space = false;
+        let mut filename = false;
+        let number = if self.line_number { meta.line() } else { core::Option::None };
         if self.target {
             line.style(b"\x1b[2m");
             line.plain(&meta.target);
             line.reset();
             line.colon();
-            line.byte(b' ');
+            space = true;
         }
-        if self.file {
-            if let Some(path) = meta.file() { line.plain(path); line.colon(); line.byte(b' '); }
+        if self.file && !self.pretty {
+            if let Some(path) = meta.file() {
+                if space { line.byte(32); }
+                line.style(b"\x1b[2m");
+                line.plain(path);
+                filename = true;
+                line.reset();
+                line.colon();
+                space = true;
+            }
         }
-        if self.line_number {
-            if let Some(no) = meta.line() { line.unsigned(no as u64); line.colon(); line.byte(b' '); }
+        if !self.pretty || !self.file {
+            if let Some(no) = number {
+                if !self.compact && !self.pretty && self.target && !filename {
+                    line.byte(32);
+                }
+                line.style(b"\x1b[2m");
+                line.unsigned(no as u64);
+                if self.compact { line.reset(); line.colon(); }
+                else { line.byte(58); line.reset(); }
+                space = true;
+            }
         }
+        if space || self.pretty { line.byte(32); }
         line.first = true;
         event.fields.visit(line);
         if self.pretty {
+            let mut located = false;
+            if self.file {
+                if let Some(path) = meta.file() {
+                    line.raw(b"\n    ");
+                    line.location_label(b"at");
+                    line.plain(path);
+                    if let Some(no) = number { line.byte(58); line.unsigned(no as u64); }
+                    located = true;
+                }
+            }
+            if self.thread_names || self.thread_ids {
+                if located { line.byte(32); } else { line.raw(b"\n    "); }
+                line.location_label(b"on");
+                self.thread_label(line);
+            }
             let mut j = 0usize;
             while j < n {
                 if let Context::Live(_, m, fields) = &self.contexts[path[j]] {
@@ -277,6 +364,8 @@ impl<W: Writer> crate::layer::Layered<EnvFilter, Subscriber<W>> {
     configure!(with_file, yes: bool);
     configure!(with_line_number, yes: bool);
     configure!(with_level, yes: bool);
+    configure!(with_thread_ids, yes: bool);
+    configure!(with_thread_names, yes: bool);
     configure!(with_target, yes: bool);
     configure!(with_span_events, spans: super::FmtSpan);
     configure!(json);

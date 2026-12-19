@@ -1,0 +1,28 @@
+//! IDs identify native threads rather than async tasks. The process leader
+//! is main. Other IDs are assigned on first use, independently of Linux TID
+//! reuse, and remain stable for a worker's entire lifetime.
+use core::{ThreadLocal, UnsafeCell, worker};
+static LAST: UnsafeCell<u64> = UnsafeCell::new(1);
+#[thread_local]
+static ID: ThreadLocal<u64>;
+
+pub fn id() -> u64 {
+    // This native thread alone reads and writes its local ID. The shared
+    // counter uses sequentially consistent compare-exchange.
+    unsafe {
+        let id = ID.get_or_init(0);
+        if *id == 0 {
+            if os::getpid() == os::gettid() { *id = 1; }
+            else {
+                loop {
+                    let n = worker::load(LAST.get());
+                    if worker::compare_exchange(LAST.get(), n, n + 1) == n {
+                        *id = n + 1;
+                        break;
+                    }
+                }
+            }
+        }
+        *id
+    }
+}
