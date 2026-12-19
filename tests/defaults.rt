@@ -103,7 +103,11 @@ fn interleave() -> u8 {
     let mut d = Dispatch::new(Registry::<7>::new());
     let span = Span::request(84);
     if let Err(_) = rastro::info_span!(d, span, b"test", b"task", Fields::new()) { return 174; }
-    match rokio::block_on(work(7).instrument(span, &mut d)) {
+    let mut task = work(7).instrument(span, &mut d);
+    if task.span().span_id != span.span_id { return 230; }
+    *task.span_mut() = span;
+    let future = task.into_inner();
+    match rokio::block_on(future.instrument(span, &mut d)) {
         Ok(Ok(())) => {}, _ => return 175,
     }
     let mut i = 2usize;

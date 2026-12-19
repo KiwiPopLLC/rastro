@@ -50,3 +50,11 @@ where F::Output: Drop,
 
     fn finish(pin self) {}
 }
+
+impl<'a, F, S> Instrumented<'a, F, S> {
+    pub fn span(&self) -> &Span { &self.span }
+    pub fn span_mut(&mut self) -> &mut Span { &mut self.span }
+    pub fn inner(&self) -> &F { &self.inner }
+    pub fn inner_mut(&mut self) -> &mut F { &mut self.inner }
+    pub fn into_inner(self) -> F { self.inner }
+}
