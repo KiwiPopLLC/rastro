@@ -30,21 +30,21 @@ where F::Output: Drop,
     type Output = Result<F::Output, Error>;
 
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Err(e) = self.dispatch.enter(self.span) { return Poll::Ready(Err(e)); }
+        let enabled = !self.span.is_disabled();
+        if enabled {
+            if let Err(e) = self.dispatch.enter(self.span) { return Poll::Ready(Err(e)); }
+        }
         let step = {
             // Only poll the disjoint pinned field until the guard drops.
             let guard = unsafe { crate::dispatcher::scope(&mut *self.dispatch) };
             self.inner.poll(cx)
         };
+        if enabled {
+            if let Err(e) = self.dispatch.exit(self.span) { return Poll::Ready(Err(e)); }
+        }
         match step {
-            Poll::Pending => match self.dispatch.exit(self.span) {
-                Ok(()) => Poll::Pending,
-                Err(e) => Poll::Ready(Err(e)),
-            },
-            Poll::Ready(value) => match self.dispatch.exit(self.span) {
-                Ok(()) => Poll::Ready(Ok(value)),
-                Err(e) => Poll::Ready(Err(e)),
-            },
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(value) => Poll::Ready(Ok(value)),
         }
     }
 

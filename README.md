@@ -116,6 +116,21 @@ fn main() -> u8 {
   default operations return `Ok(false)`, the parent is root and the macros
   skip field evaluation. Errors from a selected subscriber propagate.
 
+`Span::current()` snapshots the active parent on the selected dispatch.
+When no span is active it returns `Span::none()`, the all-zero disabled
+handle. Use that handle when registration returns `Ok(false)`. It has no
+metadata, so `is_none()` and `is_disabled()` coincide. `id()` returns the
+request-local number for a nonempty handle. A handle does not keep a
+registration alive. Keep the same dispatch selected until use is complete.
+
+`span.or_current()` substitutes the active parent for a disabled span.
+`span.in_scope(callback)` runs a synchronous function on the default
+dispatch and reports entry or exit failures. A disabled handle runs the
+callback directly and never changes the active parent. A nonempty handle
+requires a live registration. With `entered` and `instrument`, disabled
+handles skip span entry and exit while still forwarding events to the
+selected dispatch.
+
 These defaults require a single-threaded process. The bootstrap core
 has no thread-local storage. The [default tests](tests/defaults.rt)
 cover nested callbacks, filter and sink failures, recursion, interleaved
