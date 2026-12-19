@@ -411,6 +411,15 @@ impl Fields {
         match fields.merge(self) { Ok(()) => Ok(fields), Err(e) => Err(e) }
     }
 
+    /// Process escaped braces in a format literal with no arguments.
+    pub fn with_literal(&self, message: &str) -> Result<Fields, Error> {
+        let mut fields = Fields::new();
+        let mut pattern = Message::new(message);
+        match pattern.literal() { Ok(false) => {}, Ok(true) => return Err(Error::Missing), Err(e) => return Err(e) }
+        if let Err(e) = fields.record(b"message", Value::Text(pattern.text)) { return Err(e); }
+        match fields.merge(self) { Ok(()) => Ok(fields), Err(e) => Err(e) }
+    }
+
     pub fn record_formatted<T: FieldValue>(&mut self, key: &str, value: &T, debug: bool)
         -> Result<(), Error> {
         match formatted(value, debug) {
@@ -485,4 +494,135 @@ fn render(value: &Value, debug: bool) -> Result<Text, Error> {
 fn signed_text(n: i128) -> Result<Text, Error> {
     if n < 0 { Ok(Text::wide((-(n + 1)) as u128 + 1, true)) }
     else { Ok(Text::wide(n as u128, false)) }
+}
+
+/// Sequential formatting for tracing's trailing message. The output uses
+/// the same bound as an ordinary field and never exposes a partial value.
+#[derive(Drop)]
+pub struct Message<'a> {
+    pattern: &'a str,
+    at: usize,
+    text: Text,
+}
+
+impl<'a> Message<'a> {
+    pub fn new(pattern: &'a str) -> Self {
+        Message { pattern, at: 0, text: Text { bytes: [0u8; 48], len: 0 } }
+    }
+
+    // true means a placeholder follows. Leave the cursor after its opening brace.
+    fn literal(&mut self) -> Result<bool, Error> {
+        let input = self.pattern.as_bytes();
+        while self.at < self.pattern.len() {
+            let b = input[self.at];
+            self.at += 1;
+            if b == b'{' || b == b'}' {
+                if self.at < self.pattern.len() && input[self.at] == b { self.at += 1; }
+                else if b == b'{' { return Ok(true); }
+                else { return Err(Error::Rejected); }
+            }
+            if self.text.len == 48 { return Err(Error::TextTooLong); }
+            self.text.append(b);
+        }
+        Ok(false)
+    }
+
+    pub fn argument<T: FieldValue>(&mut self, arg: &T) -> Result<(), Error> {
+        match self.literal() { Ok(true) => {}, Ok(false) => return Err(Error::Rejected), Err(e) => return Err(e) }
+        let input = self.pattern.as_bytes();
+        let len = self.pattern.len();
+        let mut debug = false;
+        if self.at < len && input[self.at] == b':' {
+            self.at += 1;
+            if self.at < len && input[self.at] == b'?' { debug = true; self.at += 1; }
+        }
+        if self.at == len || input[self.at] != b'}' { return Err(Error::Rejected); }
+        self.at += 1;
+        let part = match arg.formatted(debug) { Ok(t) => t, Err(e) => return Err(e) };
+        if part.len > 48 - self.text.len { return Err(Error::TextTooLong); }
+        let mut i = 0usize;
+        while i < part.len { self.text.append(part.bytes[i]); i += 1; }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, rest: &Fields) -> Result<Fields, Error> {
+        match self.literal() { Ok(false) => {}, Ok(true) => return Err(Error::Missing), Err(e) => return Err(e) }
+        let mut fields = Fields::new();
+        if let Err(e) = fields.record(b"message", Value::Debug(self.text)) { return Err(e); }
+        match fields.merge(rest) { Ok(()) => Ok(fields), Err(e) => Err(e) }
+    }
+}
+
+// Two format arguments have the same macro shape as the original
+// (target bytes, event name, fields) shorthand. Select by literal type
+// before evaluating the arguments so disabled sites stay lazy.
+pub trait EventStart {
+    type Start: Drop;
+    fn start(self) -> Self::Start;
+}
+impl<'a> EventStart for &'a str {
+    type Start = Message<'a>;
+    fn start(self) -> Message<'a> { Message::new(self) }
+}
+// With a string target, the old target/name/fields form is also
+// valid. A placeholder distinguishes a format from that target.
+pub trait EventTail {
+    fn complete_pair(&self, message: &mut Message<'_>) -> Result<Fields, Error>;
+}
+impl<T: FieldValue> EventTail for T {
+    fn complete_pair(&self, message: &mut Message<'_>) -> Result<Fields, Error> {
+        if let Err(e) = message.argument(self) { return Err(e); }
+        message.finish(&Fields::new())
+    }
+}
+impl EventTail for Fields {
+    fn complete_pair(&self, message: &mut Message<'_>) -> Result<Fields, Error> {
+        if message.at != 0 { return Err(Error::Rejected); }
+        Ok(*self)
+    }
+}
+impl<'a> Message<'a> {
+    fn has_format(&self) -> bool {
+        let mut i = 0usize;
+        while i < self.pattern.len() {
+            if self.pattern.as_bytes()[i] == b'{' { return true; }
+            i += 1;
+        }
+        false
+    }
+    pub fn enabled(&self, meta: &crate::Metadata) -> bool {
+        !self.has_format() || crate::dispatcher::enabled(meta)
+    }
+    pub fn first<T: FieldValue>(&mut self, meta: &mut crate::Metadata, value: &T) -> Result<bool, Error> {
+        if self.has_format() {
+            return match self.argument(value) { Ok(()) => Ok(true), Err(e) => Err(e) };
+        }
+        meta.target = match Text::from_str(self.pattern) { Ok(t) => t, Err(e) => return Err(e) };
+        meta.name = match value.field_value() {
+            Ok(Value::Text(t)) | Ok(Value::Bytes(t)) => t,
+            Err(e) => return Err(e), _ => return Err(Error::Rejected),
+        };
+        if meta.name.len == 0 || meta.target.len == 0 { return Err(Error::EmptyName); }
+        Ok(crate::dispatcher::enabled(meta))
+    }
+    pub fn second<T: EventTail>(&mut self, value: &T) -> Result<Fields, Error> {
+        value.complete_pair(self)
+    }
+}
+
+#[derive(Drop)]
+pub struct ExplicitSite<'a, const N: usize> { target: &'a [u8; N] }
+impl<'a, const N: usize> EventStart for &'a [u8; N] {
+    type Start = ExplicitSite<'a, N>;
+    fn start(self) -> ExplicitSite<'a, N> { ExplicitSite { target: self } }
+}
+impl<'a, const N: usize> ExplicitSite<'a, N> {
+    pub fn enabled(&self, meta: &crate::Metadata) -> bool { true }
+    pub fn first<T: MetadataText + core::Copy>(&mut self, meta: &mut crate::Metadata, name: &T) -> Result<bool, Error> {
+        meta.target = match Text::new(self.target) { Ok(t) => t, Err(e) => return Err(e) };
+        meta.name = match Text::from_name(*name) { Ok(t) => t, Err(e) => return Err(e) };
+        if meta.name.len == 0 || meta.target.len == 0 { return Err(Error::EmptyName); }
+        Ok(crate::dispatcher::enabled(meta))
+    }
+    pub fn second(&mut self, fields: &Fields) -> Result<Fields, Error> { Ok(*fields) }
 }

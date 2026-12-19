@@ -52,8 +52,10 @@ fn record() -> Result<bool, rastro::subscriber::Error> {
 }
 ```
 
-* `rastro::warn!("retrying")` emits a literal message. For a dynamic
-  message use `message = value`. Formatting placeholders are unsupported.
+* `rastro::warn!("retrying in {} ms", delay)` formats a message. Use
+  `{}` or `{:}` for Display, `{:?}` for Debug and `{{` or `}}` for literal
+  braces. For dynamic text with uninterpreted braces, use
+  `message = value` or `Fields::with_message`.
 * `rastro::event!(name: "sent", target: "net", Level::INFO, size = 42u64)`
   sets both labels. By default the target is the calling module and the
   event name is `event <file>:<line>`. Explicit names and targets accept
@@ -75,7 +77,19 @@ fn record() -> Result<bool, rastro::subscriber::Error> {
   kind. These checks return false for invalid targets. They do not
   evaluate payload-dependent filters.
 
-See [compiled macro examples](tests/callsites.rt).
+A format string can follow structured fields, as in
+`rastro::info!(id = job, "sent {} to {:?}", count, user)`.
+The message is the first field visited. Interpolated messages use
+`record_debug`. Filtered events skip argument evaluation. Once enabled,
+arguments run in order until an error. The 48-byte message limit includes
+escaping. An overflow returns `TextTooLong`. A missing argument returns
+`Missing`. Extra arguments and unsupported format syntax can return
+`Rejected`. Use explicit `target:` and `name:` labels for a target
+containing an opening brace, since the two-argument format shorthand
+shares syntax with `info!(target, name, fields)`.
+
+See [compiled macro examples](tests/callsites.rt) and
+[message tests](tests/modifiers.rt).
 
 ### Debug and display fields
 

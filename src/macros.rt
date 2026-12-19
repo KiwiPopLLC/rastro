@@ -56,6 +56,9 @@ macro_rules! event {
     (@level $level:expr; % $($args:tt)+) => {
         $crate::event!(@named [] $crate::metadata!($level), % $($args)+)
     };
+    (@level $level:expr; $msg:literal, $($args:tt)+) => {
+        $crate::event!($level, $msg, $($args)+)
+    };
     (@level $level:expr; $dispatch:expr, parent: $parent:expr, $target:expr, $name:expr, $fields:expr) => {
         $crate::event!($dispatch, parent: $parent, $level, $target, $name, $fields)
     };
@@ -77,8 +80,11 @@ macro_rules! event {
 
     // Resolve metadata before parsing mixed shorthand, modifiers and
     // expressions. Keep prebuilt Fields and explicit dispatch forms.
-    (@input $parent:tt $meta:expr, $message:literal) => {
-        $crate::event!(@named $parent $meta, message = $message)
+    (@input $parent:tt $meta:expr, $msg:literal, $($args:tt)+) => {
+        $crate::event!(@named $parent $meta, $msg, $($args)+)
+    };
+    (@input $parent:tt $meta:expr, $message:literal $(,)?) => {
+        $crate::event!(@named $parent $meta, $message)
     };
     (@input $parent:tt $meta:expr, $key:ident = $($args:tt)+) => {
         $crate::event!(@named $parent $meta, $key = $($args)+)
@@ -109,14 +115,41 @@ macro_rules! event {
     (@parent $parent:expr, $level:expr, $key:ident = $($args:tt)+) => {
         $crate::event!(@named [$parent] $crate::metadata!($level), $key = $($args)+)
     };
+    (@parent $parent:expr, $level:expr, $msg:literal, $a:expr, $b:expr) => {
+        $crate::event!(@pair [$parent] $level, $msg, $a, $b)
+    };
     (@parent $parent:expr, $level:expr, $target:expr, $name:expr, $fields:expr) => {
         $crate::event!(@child $parent, $crate::metadata!(name: $name, target: $target, $level), $fields)
     };
     (@parent $parent:expr, $level:expr, $($args:tt)+) => {
         $crate::event!(@input [$parent] $crate::metadata!($level), $($args)+)
     };
-    ($level:expr, $message:literal) => {
-        $crate::event!(@named [] $crate::metadata!($level), message = $message)
+    (@pair $parent:tt $level:expr, $msg:literal, $a:expr, $b:expr) => {{
+        match $crate::metadata!($level) {
+            Err(e) => Err(e),
+            Ok(mut meta) => {
+                let mut site = $crate::field::EventStart::start($msg);
+                if site.enabled(&meta) {
+                    match site.first(&mut meta, &($a)) {
+                        Ok(true) => match site.second(&($b)) {
+                            Ok(values) => $crate::event!(@submit $parent meta, values),
+                            Err(e) => Err(e),
+                        },
+                        Ok(false) => Ok(false),
+                        Err(e) => Err(e),
+                    }
+                } else { Ok(false) }
+            },
+        }
+    }};
+    ($level:expr, $msg:literal, $a:expr, $b:expr) => {
+        $crate::event!(@pair [] $level, $msg, $a, $b)
+    };
+    ($level:expr, $msg:literal, $($args:tt)+) => {
+        $crate::event!(@named [] $crate::metadata!($level), $msg, $($args)+)
+    };
+    ($level:expr, $message:literal $(,)?) => {
+        $crate::event!(@named [] $crate::metadata!($level), $message)
     };
     ($level:expr, $key:ident = $($args:tt)+) => {
         $crate::event!(@named [] $crate::metadata!($level), $key = $($args)+)
@@ -395,7 +428,18 @@ macro_rules! event_enabled {
 macro_rules! fields {
     (@parse $fields:ident;) => { Ok($fields) };
     (@parse $fields:ident; ,) => { Ok($fields) };
-    (@parse $fields:ident; $message:literal, $(,)?) => { $fields.with_message($message) };
+    (@parse $fields:ident; $message:literal, $(,)?) => { $fields.with_literal($message) };
+    (@parse $fields:ident; $msg:literal, $($args:tt)+) => {{
+        let mut message = $crate::field::Message::new($msg);
+        $crate::fields!(@format message $fields; $($args)+)
+    }};
+    (@format $message:ident $fields:ident; $(,)?) => { $message.finish(&$fields) };
+    (@format $message:ident $fields:ident; $arg:expr, $($rest:tt)*) => {
+        match $message.argument(&($arg)) {
+            Ok(()) => $crate::fields!(@format $message $fields; $($rest)*),
+            Err(e) => Err(e),
+        }
+    };
     (@parse $fields:ident; ? $key:ident, $($rest:tt)*) => {
         $crate::fields!(@parse $fields; $key = ? $key, $($rest)*)
     };
@@ -425,6 +469,8 @@ macro_rules! fields {
         let mut fields = $crate::Fields::new();
         $crate::fields!(@parse fields; $($args)+,)
     }};
+    ($msg:literal) => { $crate::Fields::new().with_literal($msg) };
+    ($msg:literal, $($args:tt)+) => { $crate::fields!(@start $msg, $($args)+) };
     (? $($args:tt)+) => { $crate::fields!(@start ? $($args)+) };
     (% $($args:tt)+) => { $crate::fields!(@start % $($args)+) };
     ($key:ident $($args:tt)*) => { $crate::fields!(@start $key $($args)*) };

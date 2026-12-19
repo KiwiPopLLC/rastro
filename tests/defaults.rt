@@ -5,7 +5,15 @@ use rastro::prelude::{Instrument, WithSubscriber};
 
 fn tick(count: &mut usize) -> Fields { *count += 1; Fields::new() }
 
+fn number(count: &mut usize) -> usize { *count += 1; *count }
 fn inner() -> u8 {
+    let mut lazy = 0usize;
+    match rastro::trace!("{} {}", number(&mut lazy), number(&mut lazy)) {
+        Ok(false) => if lazy != 0 { return 153; }, _ => return 154,
+    }
+    match rastro::trace!(target: "test", n = number(&mut lazy), "{}", number(&mut lazy)) {
+        Ok(false) => if lazy != 0 { return 155; }, _ => return 156,
+    }
     let mut count = 0usize;
     match rastro::trace!(b"test", b"ignored", tick(&mut count)) {
         Ok(false) => if count != 0 { return 151; }, _ => return 152,

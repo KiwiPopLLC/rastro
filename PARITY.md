@@ -61,6 +61,13 @@ Ravel JSON parsed all 337 JSON records from these event and span checks
 and the README example. The example preserved the numeric count,
 the display string and the quoted Debug string as separate values.
 
+[Event macros](https://github.com/tokio-rs/tracing/blob/c98e3b884d847d630acb2191043d2b2644d4713b/tracing/src/macros.rs)
+with positional messages matched 1,056 output lines after source path
+normalization. Cases covered escaped braces, Debug and Display, target
+labels, trailing commas and mixed fields. Ravel JSON decoded the 192
+JSON lines and the documentation example. Local tests also check
+filtered expressions, overflow, argument order and syntax failures.
+
 ## Remaining differences
 
 * IDs are local to a dispatcher. Callers explicitly close live spans. Copying a span
@@ -71,8 +78,10 @@ the display string and the quoted Debug string as separate values.
   syntax are outside that subset. Debug comparisons cover common string
   escapes. Arbitrary byte-array debug matching is unavailable.
 * Macro fields use identifier keys. Debug and Display support
-  `FieldValue` types. Messages accept literals without Rust format
-  interpolation. Nonprinting Unicode escaping can differ. Byte arrays
+  `FieldValue` types. Messages use sequential placeholders and fit 48
+  bytes. Named captures, indexed arguments, padding and precision are
+  unavailable. Format errors are reported at runtime. Nonprinting
+  Unicode escaping can differ. Byte arrays
   use the decimal Debug representation for either modifier.
   File and module metadata exceeding 48 bytes is omitted. Oversized
   generated names fall back to a short label.
