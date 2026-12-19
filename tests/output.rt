@@ -125,6 +125,24 @@ fn contexts() -> u8 {
     }
     let expected = b"{\"kind\":\"event\",\"name\":\"done\",\"trace_id\":5,\"span_id\":2,\"parent_id\":1,\"ok\":true,\"span\":{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"},\"spans\":[{\"id\":12,\"name\":\"req\"},{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"}]}\n";
     if !equal(d.subscriber().writer(), expected) { return 209; }
+    d.subscriber_mut().writer_mut().clear();
+    {
+        let mut guard = match child.entered(&mut d) { Ok(g) => g, _ => return 211 };
+        if let Err(_) = rastro::info!(guard, parent: Parent::Span(root), b"api", b"other", Fields::new()) {
+            return 212;
+        }
+    }
+    let other = b"{\"kind\":\"event\",\"name\":\"other\",\"trace_id\":5,\"span_id\":1,\"parent_id\":0,\"span\":{\"id\":12,\"name\":\"req\"},\"spans\":[{\"id\":12,\"name\":\"req\"},{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"}]}\n";
+    if !equal(d.subscriber().writer(), other) { return 213; }
+    d.subscriber_mut().writer_mut().clear();
+    {
+        let mut guard = match child.entered(&mut d) { Ok(g) => g, _ => return 214 };
+        if let Err(_) = rastro::info!(guard, parent: Parent::Root, b"api", b"root", Fields::new()) {
+            return 215;
+        }
+    }
+    let separate = b"{\"kind\":\"event\",\"name\":\"root\",\"span\":{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"},\"spans\":[{\"id\":12,\"name\":\"req\"},{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"}]}\n";
+    if !equal(d.subscriber().writer(), separate) { return 216; }
     if let Err(_) = d.try_close(child) { return 210; }
     if let Err(_) = d.try_close(root) { return 211; }
     d.subscriber_mut().writer_mut().clear();

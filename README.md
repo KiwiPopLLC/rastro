@@ -289,3 +289,24 @@ Run the optional process fixture after building the test executable.
 RUST_LOG='' RASTRO_TEST_VALID_E70CB8='warn,db=debug' \
   RASTRO_TEST_INVALID_E70CB8='warn,db=bad' ./test-app
 ```
+
+### Explicit event parents
+
+Use `rastro::info!(d, parent: Parent::Span(prior), b"api", b"done", fields)`
+to associate an event with another live span without entering it.
+Use `Parent::Root` for a parentless event. Import `Parent` from
+`rastro::subscriber`. All five level macros accept the same syntax,
+including scoped defaults when the dispatch argument is omitted.
+An unknown explicit parent returns `Error::InvalidSpan` after filtering.
+
+The structured `subscriber::Event` now captures both the entered scope
+and the parent selection. Construct it with `new` or `new_child_of`.
+Existing struct literals need to migrate to these constructors.
+The `parent` field holds the resolved parent. The `parent()` method
+returns only an explicitly selected span. Use `is_root()` and
+`is_contextual()` to distinguish the other two cases.
+
+JSON follows tracing-subscriber. The optional `span` object uses an
+explicit span when provided and otherwise falls back to the current
+scope, even for an explicit root. The optional `spans` list always
+describes the entered scope. See [output tests](tests/output.rt).

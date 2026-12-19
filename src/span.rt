@@ -28,6 +28,11 @@ impl<'a, S: Subscriber> Entered<'a, S> {
         self.dispatch.event(metadata, fields)
     }
 
+    pub fn event_child_of(&mut self, parent: crate::subscriber::Parent, metadata: Metadata, fields: Fields)
+        -> Result<bool, Error> {
+        self.dispatch.event_child_of(parent, metadata, fields)
+    }
+
     pub fn record(&mut self, fields: Fields) -> Result<(), Error> {
         self.dispatch.record(self.span, fields)
     }

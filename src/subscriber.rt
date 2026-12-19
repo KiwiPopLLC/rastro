@@ -57,7 +57,41 @@ impl Metadata {
 pub enum Parent { Root, Span(Span) }
 
 #[derive(Copy, Drop)]
-pub struct Event { pub parent: Parent, pub metadata: Metadata, pub fields: Fields }
+pub struct Event {
+    pub parent: Parent,
+    pub metadata: Metadata,
+    pub fields: Fields,
+    pub current: Parent,
+    contextual: bool,
+}
+
+impl Event {
+    pub fn new(metadata: Metadata, fields: Fields) -> Event {
+        let current = crate::dispatcher::current_span();
+        Event { parent: current, metadata, fields, current, contextual: true }
+    }
+    pub fn new_child_of(parent: Parent, metadata: Metadata, fields: Fields) -> Event {
+        Event { parent, metadata, fields, current: crate::dispatcher::current_span(), contextual: false }
+    }
+    pub fn is_contextual(&self) -> bool { self.contextual }
+    pub fn is_root(&self) -> bool {
+        match self.parent { Parent::Root => !self.contextual, _ => false }
+    }
+    pub fn parent(&self) -> core::Option<Span> {
+        if self.contextual { return core::Option::None; }
+        match self.parent {
+            Parent::Span(s) => core::Option::Some(s), Parent::Root => core::Option::None,
+        }
+    }
+    pub fn metadata(&self) -> &Metadata { &self.metadata }
+    pub fn record<V: crate::Visit>(&self, visitor: &mut V) { self.fields.visit(visitor); }
+    pub fn child_of(parent: Parent, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        crate::dispatcher::event_child_of(parent, metadata, fields)
+    }
+    pub fn dispatch(metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        crate::dispatcher::event(metadata, fields)
+    }
+}
 
 #[derive(Copy, Drop)]
 pub enum Notification {
@@ -211,8 +245,19 @@ impl<S: Subscriber> Dispatch<S> {
     }
 
     pub fn event(&mut self, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        self.emit(self.current_span(), true, metadata, fields)
+    }
+
+    pub fn event_child_of(&mut self, parent: Parent, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        self.emit(parent, false, metadata, fields)
+    }
+
+    fn emit(&mut self, parent: Parent, contextual: bool, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
         if !self.enabled(&metadata) { return Ok(false); }
-        let event = Event { parent: self.current_span(), metadata, fields };
+        if let Parent::Span(s) = parent {
+            if let Err(e) = self.find(s) { return Err(e); }
+        }
+        let event = Event { parent, metadata, fields, current: self.current_span(), contextual };
         match self.subscriber.record(Notification::Event(event)) {
             Ok(()) => Ok(true),
             Err(e) => Err(e),

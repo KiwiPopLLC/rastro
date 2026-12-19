@@ -151,7 +151,20 @@ impl<W: Writer> Subscriber<W> {
         }
     }
 
-    fn scope(&self, line: &mut Line, span: &Span) {
+    fn scope(&self, line: &mut Line, event: &crate::subscriber::Event) {
+        // JSON "span" prefers an explicit parent. "spans" is the entered scope.
+        if self.current {
+            let parent = match event.parent { Parent::Root => event.current, p => p };
+            if let Parent::Span(s) = parent {
+                let i = self.find(s.trace_id, s.span_id);
+                if i < 8 {
+                    line.key(b"span");
+                    line.context(&self.contexts[i]);
+                }
+            }
+        }
+        if !self.list { return; }
+        let span = match event.current { Parent::Span(s) => s, Parent::Root => return };
         let mut path = [0usize; 8];
         let mut n = 0usize;
         let mut id = span.span_id;
@@ -162,11 +175,7 @@ impl<W: Writer> Subscriber<W> {
             n += 1;
             if let Context::Live(s, _, _) = self.contexts[i] { id = s.parent_id; }
         }
-        if self.current && n > 0 {
-            line.key(b"span");
-            line.context(&self.contexts[path[0]]);
-        }
-        if self.list && n > 0 {
+        if n > 0 {
             line.key(b"spans");
             line.byte(b'[');
             while n > 0 {
@@ -212,7 +221,7 @@ impl<W: Writer> Subscriber<W> {
                     event.fields.visit(&mut line);
                 } else { line.fields(&event.fields); }
                 if self.json && (self.current || self.list) {
-                    if let Parent::Span(span) = &event.parent { self.scope(&mut line, span); }
+                    self.scope(&mut line, event);
                 }
             },
         }

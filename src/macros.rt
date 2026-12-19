@@ -1,6 +1,23 @@
 /// Construct the payload lazily, after the level and target filters.
 #[macro_export]
 macro_rules! event {
+    (parent: $parent:expr, $level:expr, $target:expr, $name:expr, $fields:expr) => {{
+        match $crate::Metadata::new($target, $name, $level) {
+            Err(e) => Err(e),
+            Ok(meta) => if $crate::dispatcher::enabled(&meta) {
+                $crate::dispatcher::event_child_of($parent, meta, $fields)
+            } else { Ok(false) },
+        }
+    }};
+    ($dispatch:expr, parent: $parent:expr, $level:expr, $target:expr, $name:expr, $fields:expr) => {{
+        let recorder = &mut $dispatch;
+        match $crate::Metadata::new($target, $name, $level) {
+            Err(e) => Err(e),
+            Ok(meta) => if recorder.enabled(&meta) {
+                recorder.event_child_of($parent, meta, $fields)
+            } else { Ok(false) },
+        }
+    }};
     ($level:expr, $target:expr, $name:expr, $fields:expr) => {{
         match $crate::Metadata::new($target, $name, $level) {
             Err(e) => Err(e),
@@ -22,6 +39,12 @@ macro_rules! event {
 
 #[macro_export]
 macro_rules! error {
+    (parent: $parent:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!(parent: $parent, $crate::Level::ERROR, $target, $name, $fields)
+    };
+    ($dispatch:expr, parent: $parent:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!($dispatch, parent: $parent, $crate::Level::ERROR, $target, $name, $fields)
+    };
     ($target:expr, $name:expr, $fields:expr) => {
         $crate::event!($crate::Level::ERROR, $target, $name, $fields)
     };
@@ -32,6 +55,12 @@ macro_rules! error {
 
 #[macro_export]
 macro_rules! warn {
+    (parent: $parent:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!(parent: $parent, $crate::Level::WARN, $target, $name, $fields)
+    };
+    ($dispatch:expr, parent: $parent:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!($dispatch, parent: $parent, $crate::Level::WARN, $target, $name, $fields)
+    };
     ($target:expr, $name:expr, $fields:expr) => {
         $crate::event!($crate::Level::WARN, $target, $name, $fields)
     };
@@ -42,6 +71,12 @@ macro_rules! warn {
 
 #[macro_export]
 macro_rules! info {
+    (parent: $parent:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!(parent: $parent, $crate::Level::INFO, $target, $name, $fields)
+    };
+    ($dispatch:expr, parent: $parent:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!($dispatch, parent: $parent, $crate::Level::INFO, $target, $name, $fields)
+    };
     ($target:expr, $name:expr, $fields:expr) => {
         $crate::event!($crate::Level::INFO, $target, $name, $fields)
     };
@@ -52,6 +87,12 @@ macro_rules! info {
 
 #[macro_export]
 macro_rules! debug {
+    (parent: $parent:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!(parent: $parent, $crate::Level::DEBUG, $target, $name, $fields)
+    };
+    ($dispatch:expr, parent: $parent:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!($dispatch, parent: $parent, $crate::Level::DEBUG, $target, $name, $fields)
+    };
     ($target:expr, $name:expr, $fields:expr) => {
         $crate::event!($crate::Level::DEBUG, $target, $name, $fields)
     };
@@ -62,6 +103,12 @@ macro_rules! debug {
 
 #[macro_export]
 macro_rules! trace {
+    (parent: $parent:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!(parent: $parent, $crate::Level::TRACE, $target, $name, $fields)
+    };
+    ($dispatch:expr, parent: $parent:expr, $target:expr, $name:expr, $fields:expr) => {
+        $crate::event!($dispatch, parent: $parent, $crate::Level::TRACE, $target, $name, $fields)
+    };
     ($target:expr, $name:expr, $fields:expr) => {
         $crate::event!($crate::Level::TRACE, $target, $name, $fields)
     };
