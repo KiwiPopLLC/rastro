@@ -1,3 +1,4 @@
+mod guards;
 mod writers;
 mod multifield;
 mod environment;
@@ -77,5 +78,6 @@ fn main() -> u8 {
     if status != 0 { return status; }
     let status = output::run();
     if status != 0 { return status; }
+    let guard_code = guards::run(); if guard_code != 0 { return guard_code; }
     defaults::run()
 }

@@ -2,6 +2,9 @@
 pub use crate::dispatcher::SetGlobalDefaultError as TryInitError;
 
 pub trait SubscriberInitExt: crate::subscriber::Subscriber + Drop + 'static {
+    fn set_default(self) -> Result<crate::dispatcher::DefaultGuard, TryInitError> {
+        crate::subscriber::set_default(self)
+    }
     fn try_init(self) -> Result<(), TryInitError> {
         crate::subscriber::set_global_default(self)
     }

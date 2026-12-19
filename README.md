@@ -98,7 +98,25 @@ fn main() -> u8 {
 - `dispatcher::with_default` borrows a dispatch for a synchronous function
   pointer call. Nesting restores the previous default on return.
   `subscriber::with_default` takes ownership of a subscriber for that call.
-- Import `rastro::WithSubscriber` and use
+- `subscriber::set_default(subscriber)`, `dispatcher::set_default(dispatch)`
+  and `SubscriberInitExt::set_default()` return an owned `DefaultGuard` in
+  a `Result`. Keep the guard bound for the scope. Dropping it restores the
+  most recent remaining default, including when guards drop out of order.
+  Use `Dispatch::none()` or `subscriber::NoSubscriber::new()` for silence.
+- Guarded installs require static ownership and can return `Storage` on
+  allocation failure. Each guard keeps a page-rounded dispatch allocation.
+  Rastro takes the dispatch by value where Rust tracing clones a shared
+  dispatch. For borrowed subscribers, use `with_default`. An owned guard
+  returned by a callback remains installed without retaining the borrow.
+- `dispatcher::get_default(callback)` passes a temporary `&mut Current`
+  to a function pointer. It supports enabled checks, events, current span
+  lookup and span lifecycle operations. Recursive lookups see a disabled
+  view even for a global subscriber. `get_current` skips the callback
+  during recursive access and returns `None`. Dropping the active guard
+  during a callback defers subscriber destruction until the callback ends.
+- Keep guards out of suspended futures. Other tasks on this driver would
+  see the same default until the guard drops.
+  Import `rastro::WithSubscriber` and use
   `future.with_subscriber(&mut dispatch)` to select a default during each
   poll. The wrapper preserves the future's output. `Instrument` also selects
   its dispatch while polling inside a span. Pending, completion and
@@ -134,7 +152,9 @@ selected dispatch.
 These defaults require a single-threaded process. The bootstrap core
 has no thread-local storage. The [default tests](tests/defaults.rt)
 cover nested callbacks, filter and sink failures, recursion, interleaved
-futures, cancellation and one-time global installation.
+futures, cancellation and one-time global installation. The
+[guard tests](tests/guards.rt) cover disabled dispatch, subscriber
+destruction, direct callback access and out-of-order removal.
 
 ## Layers and filter directives
 

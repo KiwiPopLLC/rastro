@@ -186,6 +186,22 @@ impl<const N: usize> Subscriber for Registry<N> {
     }
 }
 
+/// A default that suppresses events and spans even inside an active scope.
+#[derive(Copy, Drop)]
+pub struct NoSubscriber {}
+impl NoSubscriber {
+    pub fn new() -> Self { NoSubscriber {} }
+}
+
+impl Subscriber for NoSubscriber {
+    fn enabled(&self, _metadata: &Metadata) -> bool { false }
+    fn record(&mut self, _notification: Notification) -> Result<(), Error> { Ok(()) }
+}
+
+impl Dispatch<NoSubscriber> {
+    pub fn none() -> Self { Dispatch::new(NoSubscriber::new()) }
+}
+
 #[derive(Drop)]
 pub struct Dispatch<S> {
     subscriber: S,
@@ -362,7 +378,11 @@ impl<S: Subscriber> Dispatch<S> {
     }
 }
 
-pub use crate::dispatcher::SetGlobalDefaultError;
+pub use crate::dispatcher::{SetGlobalDefaultError, DefaultGuard};
+
+pub fn set_default<S: Subscriber + Drop + 'static>(subscriber: S) -> Result<DefaultGuard, SetGlobalDefaultError> {
+    crate::dispatcher::set_default(Dispatch::new(subscriber))
+}
 
 /// Own a subscriber for a synchronous call. Use dispatcher::with_default
 /// to borrow a Dispatch and inspect its subscriber after the call.

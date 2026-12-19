@@ -1,0 +1,116 @@
+use core::{mem, UnsafeCell, Option};
+use rastro::{Dispatch, Fields, Level, LevelFilter, Metadata, Notification, Registry, Span};
+use rastro::subscriber::{self, DefaultGuard, Error, Parent, Subscriber};
+use rastro::dispatcher::{self, Current};
+use rastro::util::SubscriberInitExt;
+
+fn emit() -> bool {
+    match rastro::info!(b"test", b"guard", Fields::new()) { Ok(true) => true, _ => false }
+}
+
+fn enabled(d: &mut Current) -> bool {
+    let m = match Metadata::new(b"test", b"probe", Level::INFO) { Ok(m) => m, _ => return false };
+    d.enabled(&m)
+}
+
+fn inspect(d: &mut Current) -> bool {
+    if let Option::Some(_) = dispatcher::get_current(enabled) { return false; }
+    if !enabled(d) || dispatcher::get_default(enabled) || emit() { return false; }
+    match d.current_span() {
+        Parent::Span(s) => if s.trace_id != 94 { return false; },
+        _ => return false,
+    }
+    let m = match Metadata::new(b"test", b"direct", Level::INFO) { Ok(m) => m, _ => return false };
+    match d.event(m, Fields::new()) { Ok(true) => true, _ => false }
+}
+
+fn off() -> Result<DefaultGuard, subscriber::SetGlobalDefaultError> {
+    dispatcher::set_default(Dispatch::new(Registry::<0>::new()).with_max_level(LevelFilter::OFF))
+}
+
+fn release(_guard: DefaultGuard) {}
+
+fn scopes() -> u8 {
+    let outer = match Registry::<6>::new().set_default() { Ok(g) => g, _ => return 1 };
+    let span = Span::request(94);
+    match rastro::info_span!(span, b"test", b"root", Fields::new()) { Ok(true) => {}, _ => return 2 }
+    if let Err(_) = dispatcher::enter(span) { return 3; }
+    if !dispatcher::get_default(inspect) { return 4; }
+    {
+        let inner = match off() { Ok(g) => g, _ => return 5 };
+        if emit() || dispatcher::get_default(enabled) { return 6; }
+        if !subscriber::with_default(Registry::<1>::new(), emit) || emit() { return 7; }
+    }
+    if !emit() { return 8; }
+    // Returning an owned guard must never retain the borrowed dispatch.
+    let escaped = match subscriber::with_default(Registry::<0>::new(), off) {
+        Ok(g) => g, _ => return 9,
+    };
+    if emit() { return 10; }
+    release(escaped);
+    if let Err(_) = dispatcher::exit(span) { return 11; }
+    if let Err(_) = dispatcher::try_close(span) { return 12; }
+    let top = match subscriber::set_default(Registry::<1>::new()) { Ok(g) => g, _ => return 13 };
+    release(outer);
+    if !emit() || emit() { return 14; }
+    release(top);
+    if emit() || dispatcher::get_default(enabled) { return 15; }
+    0
+}
+
+// Test-only state is confined to this single driver. Remove the guard
+// from the cell before dropping it or calling any subscriber.
+static SAVED: UnsafeCell<Option<DefaultGuard>> = UnsafeCell::new(Option::None);
+static COUNT: UnsafeCell<u8> = UnsafeCell::new(0);
+
+struct SelfRemoving { id: u8 }
+impl Subscriber for SelfRemoving {
+    fn record(&mut self, _n: Notification) -> Result<(), Error> {
+        let saved = unsafe { mem::replace(&mut *SAVED.get(), Option::None) };
+        match saved { Option::Some(g) => release(g), _ => return Err(Error::Rejected) }
+        if self.id != 7 || unsafe { *COUNT.get() } != 0 || emit() { return Err(Error::Rejected); }
+        Ok(())
+    }
+}
+
+impl Drop for SelfRemoving {
+    fn drop(&mut self) {
+        // The previous subscriber should already be available again.
+        if emit() { unsafe { *COUNT.get() += 1; } }
+    }
+}
+
+fn child(d: &mut Current) -> bool {
+    let m = match Metadata::new(b"test", b"scope", Level::INFO) { Ok(m) => m, _ => return false };
+    let span = Span::request(32);
+    if !d.span_enabled(&m) { return false; }
+    match d.new_span(span, m, Fields::new()) { Ok(true) => {}, _ => return false }
+    match d.enter(span) { Ok(true) => {}, _ => return false }
+    match d.current_span() { Parent::Span(s) => if s.trace_id != 32 { return false; }, _ => return false }
+    match d.exit(span) { Ok(true) => {}, _ => return false }
+    match d.try_close(span) { Ok(true) => true, _ => false }
+}
+
+fn suppress() -> u8 {
+    let outer = match subscriber::set_default(Registry::<4>::new()) { Ok(g) => g, _ => return 20 };
+    {
+        let silent = match dispatcher::set_default(Dispatch::none()) { Ok(g) => g, _ => return 21 };
+        if emit() || dispatcher::get_default(child) { return 22; }
+        if !subscriber::with_default(Registry::<1>::new(), emit) { return 23; }
+    }
+    match dispatcher::get_current(child) { Option::Some(true) => {}, _ => return 24 }
+    if emit() { return 25; }
+    0
+}
+
+pub fn run() -> u8 {
+    let silent = suppress(); if silent != 0 { return silent; }
+    let code = scopes(); if code != 0 { return code; }
+    let fallback = match subscriber::set_default(Registry::<1>::new()) { Ok(g) => g, _ => return 16 };
+    let current = match subscriber::set_default(SelfRemoving { id: 7 }) { Ok(g) => g, _ => return 17 };
+    unsafe { *SAVED.get() = Option::Some(current); }
+    if !emit() || unsafe { *COUNT.get() } != 1 || emit() { return 18; }
+    release(fallback);
+    if emit() { return 19; }
+    0
+}

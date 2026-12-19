@@ -189,6 +189,14 @@ pub fn run() -> u8 {
     let code = interleave();
     if code != 0 { return code; }
     if let Err(_) = subscriber::set_global_default(Registry::<2>::new()) { return 185; }
+    {
+        let disabled = match dispatcher::set_default(Dispatch::none()) { Ok(g) => g, _ => return 190 };
+        if emit() { return 191; }
+        // Per-poll defaults must be visible over the guard and restore
+        // the suppressed dispatch between polls without touching global.
+        let rc = interleave();
+        if rc != 0 { return rc; }
+    }
     if !emit() { return 186; }
     if subscriber::with_default(Registry::<0>::new(), emit) { return 187; }
     match subscriber::set_global_default(Recursive {}) {
