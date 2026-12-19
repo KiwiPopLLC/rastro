@@ -88,6 +88,10 @@ impl<S: Subscriber> Subscriber for Targets<S> {
         self.allows(metadata.target.bytes(), metadata.target.len(), metadata.level) && self.inner.enabled(metadata)
     }
 
+    fn event_enabled(&self, event: &crate::subscriber::Event, scope: &crate::subscriber::Scope) -> bool {
+        self.inner.event_enabled(event, scope)
+    }
+
     fn accepts_span(&self, meta: &Metadata, fields: &crate::Fields, scope: &crate::subscriber::Scope) -> bool {
         self.inner.accepts_span(meta, fields, scope)
     }

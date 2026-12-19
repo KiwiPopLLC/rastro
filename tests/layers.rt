@@ -18,6 +18,7 @@ impl Layer for Observer {
 fn fields(calls: &mut usize) -> Fields { *calls += 1; Fields::new() }
 
 pub fn run() -> u8 {
+    let rc = event_fields(); if rc != 0 { return rc; }
     let code = field_filters();
     if code != 0 { return code; }
     let rc = dynamic();
@@ -175,4 +176,25 @@ fn field_filters() -> u8 {
     if let Err(_) = d.exit(root) { return 115; }
     if let Err(_) = d.try_close(root) { return 116; }
     0
+}
+
+fn event_fields() -> u8 {
+    let mut user = Fields::new();
+    if let Err(_) = user.record(b"user", rastro::Value::U64(4)) { return 131; }
+    let f = match EnvFilter::try_new(b"off,api[{user}]=debug") { Ok(f) => f, _ => return 132 };
+    let mut d = Dispatch::new(Registry::<4>::new().with(f));
+    let mut calls = 0usize;
+    match rastro::debug!(d, b"web", b"skip", fields(&mut calls)) { Ok(false) => {}, _ => return 133 }
+    if calls != 0 { return 134; }
+    match rastro::debug!(d, b"api", b"skip", fields(&mut calls)) { Ok(false) => {}, _ => return 135 }
+    if calls != 1 { return 136; }
+    match rastro::debug!(d, b"api::v1", b"ok", user) { Ok(true) => {}, _ => return 137 }
+    let f = match EnvFilter::try_new(b"debug,api[{user}]=off") { Ok(f) => f, _ => return 138 };
+    let mut d = Dispatch::new(Registry::<4>::new().with(f));
+    match rastro::debug!(d, b"api", b"skip", user) { Ok(false) => {}, _ => return 139 }
+    match rastro::debug!(d, b"api", b"ok", Fields::new()) { Ok(true) => {}, _ => return 140 }
+    match rastro::debug!(d, b"web", b"ok", user) { Ok(true) => {}, _ => return 141 }
+    let f = match EnvFilter::try_new(b"off,[{user=4}]=debug") { Ok(f) => f, _ => return 142 };
+    let mut d = Dispatch::new(Registry::<4>::new().with(f));
+    match rastro::debug!(d, b"api", b"skip", user) { Ok(false) => 0, _ => 143 }
 }

@@ -377,3 +377,15 @@ Applications supply the clock to keep the core independent of the OS.
 JSON and compact records escape the result. The clock runs once per
 emitted line and a failed clock writes nothing. `without_time()` removes
 the timer. See [the output tests](tests/output.rt).
+
+A presence selector without a span name also applies directly to events.
+For example, `off,api[{user}]=debug` admits DEBUG and higher events from
+targets starting with `api` when they include `user`. Conversely,
+`debug,api[{user}]=off` suppresses those events. A selector with a value
+such as `[{user=4}]=debug` still needs matching span context.
+
+Rastro builds fields at runtime. For a possible presence match,
+`Dispatch::enabled` permits evaluating the payload. The
+`Subscriber::event_enabled` and `Layer::event_enabled` callbacks receive
+the event and current scope before recording. A rejection returns
+`Ok(false)` without notifying observers.

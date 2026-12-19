@@ -115,6 +115,7 @@ pub enum Activity { Inactive, Active(Metadata, Span) }
 pub type Scope = [Activity; 8];
 
 pub trait Subscriber {
+    fn event_enabled(&self, _event: &Event, _scope: &crate::subscriber::Scope) -> bool { true }
     fn accepts_span(&self, _meta: &Metadata, _fields: &Fields, _scope: &Scope) -> bool { true }
     fn enabled_in(&self, metadata: &Metadata, _span: bool, _scope: &Scope) -> bool {
         self.enabled(metadata)
@@ -284,6 +285,7 @@ impl<S: Subscriber> Dispatch<S> {
             if let Err(e) = self.find(s) { return Err(e); }
         }
         let event = Event { parent, metadata, fields, current: self.current_span(), contextual };
+        if !self.subscriber.event_enabled(&event, &self.scope) { return Ok(false); }
         match self.subscriber.record(Notification::Event(event)) {
             Ok(()) => Ok(true),
             Err(e) => Err(e),
