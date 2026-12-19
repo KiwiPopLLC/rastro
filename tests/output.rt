@@ -1,3 +1,4 @@
+use core::Option::{Some, None};
 use rastro::fmt::{Buffer, Writer, FmtSpan, Subscriber};
 use rastro::subscriber::{Error, Parent};
 use rastro::{Dispatch, Fields, Value, Text, Span, Registry, LevelFilter};
@@ -82,7 +83,32 @@ fn failed_exit() -> u8 {
     0
 }
 
+fn location() -> u8 {
+    let meta = match rastro::Metadata::new(b"api", b"test", rastro::Level::INFO) {
+        Ok(m) => m, _ => return 144,
+    };
+    let file = match Text::new(b"src/bin/location.rs") { Ok(v) => v, _ => return 145 };
+    let module = match Text::new(b"app") { Ok(v) => v, _ => return 146 };
+    let located = meta.with_file(file).with_line(1).with_module_path(module);
+    match located.module_path() { Some(v) => if !v.is(b"app") { return 147; }, _ => return 148 }
+    let mut d = Dispatch::new(Subscriber::new(Buffer::<256>::new()).json()
+        .with_file(true).with_line_number(true));
+    let mut data = Fields::new();
+    if let Err(_) = data.record(b"n", Value::U64(4)) { return 149; }
+    if let Err(_) = d.event(located, data) { return 150; }
+    if !equal(d.subscriber().writer(),
+        b"{\"kind\":\"event\",\"level\":\"INFO\",\"target\":\"api\",\"name\":\"test\",\"filename\":\"src/bin/location.rs\",\"line_number\":1,\"fields\":{\"n\":4}}\n") { return 151; }
+    let mut plain = Dispatch::new(Subscriber::new(Buffer::<256>::new()).with_line_number(true));
+    if let Err(_) = plain.event(located, Fields::new()) { return 152; }
+    if let Err(_) = plain.event(meta, Fields::new()) { return 153; }
+    if !equal(plain.subscriber().writer(),
+        b"event level=INFO target=\"api\" name=\"test\" line_number=1\nevent level=INFO target=\"api\" name=\"test\"\n") { return 154; }
+    0
+}
+
 pub fn run() -> u8 {
+    let loc = location();
+    if loc != 0 { return loc; }
     let code = timers();
     if code != 0 { return code; }
     let rc = wide();

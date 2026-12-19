@@ -400,3 +400,10 @@ the span after close. Explicit dispatches also offer `d.metadata(span)`.
 Record and link operations return `Ok(false)` for disabled spans.
 Recording on a closed ID returns `Error::InvalidSpan`. Rastro accepts
 new field names at runtime within its field capacity.
+
+Construct metadata with `Metadata::new` instead of struct literals. Source
+locations are optional and supplied explicitly with `with_file(Text)`,
+`with_line(u32)` and `with_module_path(Text)`. Each text fits 48 bytes.
+The event macros do not capture call sites automatically. Enable
+`with_file(true)` and `with_line_number(true)` independently on the formatter
+for events and new spans. Missing locations are omitted in both output modes.

@@ -72,6 +72,8 @@ pub struct Subscriber<W> {
     json: bool,
     target: bool,
     show_level: bool,
+    file: bool,
+    line_number: bool,
     flatten: bool,
     current: bool,
     list: bool,
@@ -82,7 +84,7 @@ pub struct Subscriber<W> {
 
 impl<W: Writer> Subscriber<W> {
     pub fn new(writer: W) -> Subscriber<W> {
-        Subscriber { writer, timer: None, json: false, target: true, show_level: true,
+        Subscriber { writer, timer: None, json: false, target: true, show_level: true, file: false, line_number: false,
             flatten: false, current: false, list: false, contexts: [Context::Empty; 8],
             spans: FmtSpan::NONE, level: LevelFilter::TRACE }
     }
@@ -91,6 +93,8 @@ impl<W: Writer> Subscriber<W> {
     pub fn without_time(mut self) -> Self { self.timer = None; self }
     pub fn json(mut self) -> Subscriber<W> { self.json = true; self }
     pub fn compact(mut self) -> Subscriber<W> { self.json = false; self }
+    pub fn with_file(mut self, yes: bool) -> Self { self.file = yes; self }
+    pub fn with_line_number(mut self, yes: bool) -> Self { self.line_number = yes; self }
     pub fn with_level(mut self, yes: bool) -> Subscriber<W> { self.show_level = yes; self }
     pub fn flatten_event(mut self, yes: bool) -> Subscriber<W> { self.flatten = yes; self }
     pub fn with_current_span(mut self, yes: bool) -> Subscriber<W> { self.current = yes; self }
@@ -205,7 +209,7 @@ impl<W: Writer> Subscriber<W> {
         match note {
             Notification::NewSpan(span, meta, fields) => {
                 line.begin(b"new");
-                line.metadata(meta, self.target, self.show_level);
+                line.metadata(meta, self.target, self.show_level, self.file, self.line_number);
                 line.span(span);
                 line.fields(fields);
             },
@@ -225,7 +229,7 @@ impl<W: Writer> Subscriber<W> {
             Notification::Close(span) => { line.begin(b"close"); line.span(span); },
             Notification::Event(event) => {
                 line.begin(b"event");
-                line.metadata(&event.metadata, self.target, self.show_level);
+                line.metadata(&event.metadata, self.target, self.show_level, self.file, self.line_number);
                 if let Parent::Span(span) = &event.parent { line.span(span); }
                 if self.json && self.flatten {
                     line.first = false;
@@ -399,11 +403,17 @@ impl Line {
         if self.json { self.byte(b'"'); }
     }
 
-    fn metadata(&mut self, meta: &Metadata, target: bool, show_level: bool) {
+    fn metadata(&mut self, meta: &Metadata, target: bool, show_level: bool, file: bool, line_number: bool) {
         if show_level { self.level(meta); }
         if target { self.key(b"target"); self.quoted(&meta.target); }
         self.key(b"name");
         self.quoted(&meta.name);
+        if file {
+            if let Some(path) = meta.file() { self.key(b"filename"); self.quoted(path); }
+        }
+        if line_number {
+            if let Some(n) = meta.line() { self.number(b"line_number", n as u64); }
+        }
     }
 
     fn fields(&mut self, fields: &Fields) {

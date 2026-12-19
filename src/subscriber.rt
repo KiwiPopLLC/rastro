@@ -1,5 +1,6 @@
 //! Dispatch is task-local by ownership. Span creation, entry and closure
 //! are distinct so callers can enter a span again after a suspension.
+use core::Option::{Some, None};
 use crate::{Span, Fields, Text};
 
 #[derive(Copy, Drop)]
@@ -36,13 +37,43 @@ impl LevelFilter {
 }
 
 #[derive(Copy, Drop)]
+enum Location<T> { Missing, Known(T) }
+
+#[derive(Copy, Drop)]
 pub struct Metadata {
     pub target: Text,
     pub name: Text,
     pub level: Level,
+    file: Location<Text>,
+    module_path: Location<Text>,
+    line: Location<u32>,
 }
 
 impl Metadata {
+    pub fn with_line(mut self, value: u32) -> Self {
+        self.line = Location::Known(value);
+        self
+    }
+    pub fn line(&self) -> core::Option<u32> {
+        match &self.line { Location::Known(v) => Some(*v), _ => None }
+    }
+
+    pub fn with_module_path(mut self, value: Text) -> Self {
+        self.module_path = Location::Known(value);
+        self
+    }
+    pub fn module_path(&self) -> core::Option<&Text> {
+        match &self.module_path { Location::Known(v) => Some(v), _ => None }
+    }
+
+    pub fn with_file(mut self, value: Text) -> Self {
+        self.file = Location::Known(value);
+        self
+    }
+    pub fn file(&self) -> core::Option<&Text> {
+        match &self.file { Location::Known(v) => Some(v), _ => None }
+    }
+
     pub fn level(&self) -> &Level { &self.level }
     pub fn target(&self) -> &Text { &self.target }
     pub fn name(&self) -> &Text { &self.name }
@@ -53,7 +84,8 @@ impl Metadata {
         if N == 0 || T == 0 { return Err(Error::EmptyName); }
         let target = match Text::new(target) { Ok(t) => t, Err(e) => return Err(e) };
         let name = match Text::new(name) { Ok(t) => t, Err(e) => return Err(e) };
-        Ok(Metadata { target, name, level })
+        Ok(Metadata { target, name, level, file: Location::Missing,
+            module_path: Location::Missing, line: Location::Missing })
     }
 }
 
