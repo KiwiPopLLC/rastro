@@ -255,3 +255,44 @@ pub fn set_global_default<S: Subscriber + Drop + 'static>(
 ) -> Result<(), SetGlobalDefaultError> {
     crate::dispatcher::set_global_default(Dispatch::new(subscriber))
 }
+
+#[derive(Copy, Drop)]
+pub struct ParseLevelError {}
+
+impl Level {
+    pub fn from_str<const N: usize>(input: &[u8; N]) -> Result<Level, ParseLevelError> {
+        if N == 0 { return Err(ParseLevelError {}); }
+        match LevelFilter::from_str(input) {
+            Ok(filter) => match filter.into_level() {
+                core::Option::Some(level) => Ok(level),
+                core::Option::None => Err(ParseLevelError {}),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self.0 {
+            1 => "ERROR", 2 => "WARN", 3 => "INFO", 4 => "DEBUG", _ => "TRACE",
+        }
+    }
+}
+
+impl LevelFilter {
+    pub fn from_level(level: Level) -> LevelFilter { LevelFilter(level.0) }
+
+    pub fn into_level(self) -> core::Option<Level> {
+        if self.0 == 0 { core::Option::None } else { core::Option::Some(Level(self.0)) }
+    }
+
+    pub fn from_str<const N: usize>(input: &[u8; N]) -> Result<LevelFilter, ParseLevelError> {
+        if N == 0 { return Ok(LevelFilter::ERROR); }
+        let mut start = if input[0] == b'+' { 1usize } else { 0usize };
+        while start + 1 < N && input[start] == b'0' { start += 1; }
+        if start != 0 && N - start != 1 { return Err(ParseLevelError {}); }
+        match crate::filter::env::level(input, start, N) {
+            Ok(filter) => Ok(filter),
+            Err(_) => Err(ParseLevelError {}),
+        }
+    }
+}

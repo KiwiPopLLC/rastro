@@ -4,8 +4,12 @@ use rastro::layer::{Layer, SubscriberExt};
 use rastro::subscriber::Error;
 
 #[derive(Drop)]
-struct Observer { events: usize, other: usize }
+struct Observer { events: usize, other: usize, lifecycle: usize }
 impl Layer for Observer {
+    fn on_event(&mut self, _event: &rastro::subscriber::Event) { self.lifecycle += 1; }
+    fn on_enter(&mut self, _span: Span) { self.lifecycle *= 10; }
+    fn on_exit(&mut self, _span: Span) { self.lifecycle += 3; }
+    fn on_close(&mut self, _span: Span) { self.lifecycle *= 2; }
     fn on_notification(&mut self, n: &Notification) {
         match n { Notification::Event(_) => self.events += 1, _ => self.other += 1 }
     }
@@ -18,7 +22,7 @@ pub fn run() -> u8 {
         Ok(f) => f, _ => return 151,
     };
     let mut d = Dispatch::new(Registry::<6>::new()
-        .with(Observer { events: 0, other: 0 }).with(filter));
+        .with(Observer { events: 0, other: 0, lifecycle: 0 }).with(filter));
     let mut count = 0usize;
     match rastro::error!(d, b"api::db::pool", b"query", fields(&mut count)) {
         Ok(false) => {}, _ => return 152,
@@ -53,7 +57,7 @@ pub fn run() -> u8 {
         Err(Error::Full) => {}, _ => return 166,
     }
     let observer = d.subscriber().inner().layer();
-    if observer.events != 2 || observer.other != 4 || count != 3 { return 167; }
+    if observer.lifecycle != 46 || observer.events != 2 || observer.other != 4 || count != 3 { return 167; }
     if d.into_inner().into_inner().into_inner().len() != 6 { return 168; }
     match EnvFilter::try_new(b"a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q") {
         Err(ParseError { offset: 32, kind: ParseErrorKind::TooMany }) => {}, _ => return 169,

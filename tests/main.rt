@@ -43,6 +43,12 @@ fn check(sink: &Memory<3>, id: u64) -> bool {
 }
 
 fn main() -> u8 {
+    if let Ok(_) = rastro::Level::from_str(b"off") { return 201; }
+    if let Ok(_) = rastro::Level::from_str(b"") { return 202; }
+    let debug = match rastro::Level::from_str(b"DeBuG") { Ok(l) => l, Err(_) => return 203 };
+    if !debug.equals(rastro::Level::DEBUG) || debug.as_str().len() != 5 { return 204; }
+    let filter = match rastro::LevelFilter::from_str(b"+003") { Ok(f) => f, Err(_) => return 205 };
+    if filter.enabled(debug) || !filter.enabled(rastro::Level::INFO) { return 206; }
     let result = layers::run();
     if result != 0 { return result; }
     let mut first = Memory::<3>::new();

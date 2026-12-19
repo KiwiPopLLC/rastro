@@ -1,8 +1,16 @@
 //! Compose subscriber-wide filters and observers without a global dispatcher.
-use crate::subscriber::{Subscriber, Metadata, Error, Notification, LevelFilter};
+use crate::{Span, Fields};
+use crate::subscriber::{Event, Subscriber, Metadata, Error, Notification, LevelFilter};
 
 pub trait Layer {
     fn enabled(&self, _metadata: &Metadata) -> bool { true }
+    fn on_new_span(&mut self, _span: Span, _meta: &Metadata, _fields: &Fields) {}
+    fn on_record(&mut self, _span: Span, _fields: &Fields) {}
+    fn on_follows_from(&mut self, _span: Span, _prior: Span) {}
+    fn on_enter(&mut self, _span: Span) {}
+    fn on_exit(&mut self, _span: Span) {}
+    fn on_close(&mut self, _span: Span) {}
+    fn on_event(&mut self, _event: &Event) {}
     fn on_notification(&mut self, _notification: &Notification) {}
 }
 
@@ -26,7 +34,7 @@ impl<L, S> Layered<L, S> {
     pub fn inner_mut(&mut self) -> &mut S { &mut self.inner }
     pub fn layer(&self) -> &L { &self.layer }
     pub fn layer_mut(&mut self) -> &mut L { &mut self.layer }
-    pub fn into_inner(self) -> S { self.inner }
+    pub fn into_inner(self) -> S where L: Drop { self.inner }
 }
 
 impl<L: Layer, S: Subscriber> Subscriber for Layered<L, S> {
@@ -38,6 +46,15 @@ impl<L: Layer, S: Subscriber> Subscriber for Layered<L, S> {
         // Observe accepted notifications only. Filter changes do not suppress
         // lifecycle records for previously registered spans.
         if let Err(e) = self.inner.record(notification) { return Err(e); }
+        match &notification {
+            Notification::NewSpan(span, meta, fields) => self.layer.on_new_span(*span, meta, fields),
+            Notification::Record(span, fields) => self.layer.on_record(*span, fields),
+            Notification::FollowsFrom(span, prior) => self.layer.on_follows_from(*span, *prior),
+            Notification::Enter(span) => self.layer.on_enter(*span),
+            Notification::Exit(span) => self.layer.on_exit(*span),
+            Notification::Close(span) => self.layer.on_close(*span),
+            Notification::Event(event) => self.layer.on_event(event),
+        }
         self.layer.on_notification(&notification);
         Ok(())
     }

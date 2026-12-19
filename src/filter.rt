@@ -63,5 +63,5 @@ impl<S: Subscriber> Subscriber for Targets<S> {
     }
 }
 
-mod env;
+pub(crate) mod env;
 pub use env::{EnvFilter, ParseError, ParseErrorKind};
