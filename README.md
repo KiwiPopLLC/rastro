@@ -414,3 +414,11 @@ limit and appear in field iteration, `has_field` and presence filters.
 Visitors and formatters omit empty values. Recording Empty again leaves
 a previously recorded value intact. Exhaustive matches on `Value` must
 handle the new `Empty` variant.
+
+Combine layers before choosing a registry with
+`first.and_then(second).with_subscriber(registry)`. Import
+`rastro::layer::Layer` for both methods. The outermost layer checks
+filters first. Accepted callbacks run from the innermost observer out,
+after the subscriber accepts the record. `core::Option<L>` can serve as
+a layer. None permits all records and observes nothing. These filters
+apply to the entire subscriber.

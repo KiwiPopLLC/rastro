@@ -18,6 +18,7 @@ impl Layer for Observer {
 fn fields(calls: &mut usize) -> Fields { *calls += 1; Fields::new() }
 
 pub fn run() -> u8 {
+    let rc = composed(); if rc != 0 { return rc; }
     let rc = event_fields(); if rc != 0 { return rc; }
     let code = field_filters();
     if code != 0 { return code; }
@@ -200,4 +201,34 @@ fn event_fields() -> u8 {
     let f = match EnvFilter::try_new(b"off,[{user=4}]=debug") { Ok(f) => f, _ => return 142 };
     let mut d = Dispatch::new(Registry::<4>::new().with(f));
     match rastro::debug!(d, b"api", b"skip", user) { Ok(false) => 0, _ => 143 }
+}
+
+fn composed() -> u8 {
+    use rastro::LevelFilter;
+    let first = Observer { events: 0, other: 0, lifecycle: 0 };
+    let second = Observer { events: 0, other: 0, lifecycle: 0 };
+    let optional: core::Option<LevelFilter> = core::Option::None;
+    let layers = first.and_then(second).and_then(optional).and_then(LevelFilter::INFO);
+    let mut d = Dispatch::new(layers.with_subscriber(Registry::<5>::new()));
+    let root = Span::request(7);
+    if let Err(_) = rastro::info_span!(d, root, b"api", b"request", Fields::new()) { return 81; }
+    if let Err(_) = d.enter(root) { return 82; }
+    match rastro::info!(d, b"api", b"yes", Fields::new()) { Ok(true) => {}, _ => return 83 }
+    let mut calls = 0usize;
+    match rastro::debug!(d, b"api", b"no", fields(&mut calls)) { Ok(false) => {}, _ => return 84 }
+    if calls != 0 { return 85; }
+    if let Err(_) = d.exit(root) { return 86; }
+    if let Err(_) = d.try_close(root) { return 87; }
+    if let Ok(_) = rastro::info!(d, b"api", b"full", Fields::new()) { return 88; }
+    let pair = d.subscriber().layer().inner().inner();
+    if pair.inner().events != 1 || pair.layer().events != 1 { return 89; }
+    if pair.inner().other != 4 || pair.layer().other != 4 { return 90; }
+    if pair.inner().lifecycle != 8 || pair.layer().lifecycle != 8 { return 91; }
+    let filter = match EnvFilter::try_new(b"off,api[{user}]=debug") { Ok(f) => f, _ => return 92 };
+    let layer = LevelFilter::DEBUG.and_then(core::Option::Some(filter));
+    let mut d = Dispatch::new(Registry::<2>::new().with(layer));
+    match rastro::debug!(d, b"api", b"no", Fields::new()) { Ok(false) => {}, _ => return 93 }
+    let mut data = Fields::new();
+    if let Err(_) = data.declare(b"user") { return 94; }
+    match rastro::debug!(d, b"api", b"yes", data) { Ok(true) => 0, _ => 95 }
 }

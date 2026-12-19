@@ -1,8 +1,16 @@
 //! Compose subscriber-wide filters and observers without a global dispatcher.
 use crate::{Span, Fields};
+use crate::subscriber::Scope;
 use crate::subscriber::{Event, Subscriber, Metadata, Error, Notification, LevelFilter};
 
 pub trait Layer {
+    fn and_then<L: Layer>(self, layer: L) -> Layered<L, Self> {
+        Layered { layer, inner: self }
+    }
+    fn with_subscriber<S: Subscriber>(self, inner: S) -> Layered<Self, S> {
+        Layered { layer: self, inner }
+    }
+
     fn event_enabled(&self, _event: &Event, _scope: &crate::subscriber::Scope) -> bool { true }
     fn accepts_span(&self, _meta: &Metadata, _fields: &Fields, _scope: &crate::subscriber::Scope) -> bool { true }
     fn enabled_in(&self, metadata: &Metadata, _span: bool, _scope: &crate::subscriber::Scope) -> bool {
@@ -28,7 +36,7 @@ pub struct Layered<L, S> { layer: L, inner: S }
 
 pub trait SubscriberExt: Subscriber {
     fn with<L: Layer>(self, layer: L) -> Layered<L, Self> {
-        Layered { layer, inner: self }
+        layer.with_subscriber(self)
     }
 }
 
@@ -74,5 +82,93 @@ impl<L: Layer, S: Subscriber> Subscriber for Layered<L, S> {
         }
         self.layer.on_notification(&notification);
         Ok(())
+    }
+}
+
+// Check filters from the outside in. Once accepted, deliver lifecycle
+// callbacks from the inside out, in the order layers were composed.
+impl<L: Layer, I: Layer> Layer for Layered<L, I> {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        self.layer.enabled(metadata) && self.inner.enabled(metadata)
+    }
+    fn enabled_in(&self, metadata: &Metadata, span: bool, scope: &Scope) -> bool {
+        self.layer.enabled_in(metadata, span, scope) && self.inner.enabled_in(metadata, span, scope)
+    }
+    fn event_enabled(&self, event: &Event, scope: &Scope) -> bool {
+        self.layer.event_enabled(event, scope) && self.inner.event_enabled(event, scope)
+    }
+    fn accepts_span(&self, meta: &Metadata, fields: &Fields, scope: &Scope) -> bool {
+        self.layer.accepts_span(meta, fields, scope) && self.inner.accepts_span(meta, fields, scope)
+    }
+    fn on_new_span(&mut self, span: Span, meta: &Metadata, fields: &Fields) {
+        self.inner.on_new_span(span, meta, fields);
+        self.layer.on_new_span(span, meta, fields);
+    }
+    fn on_record(&mut self, span: Span, fields: &Fields) {
+        self.inner.on_record(span, fields);
+        self.layer.on_record(span, fields);
+    }
+    fn on_follows_from(&mut self, span: Span, prior: Span) {
+        self.inner.on_follows_from(span, prior);
+        self.layer.on_follows_from(span, prior);
+    }
+    fn on_enter(&mut self, span: Span) {
+        self.inner.on_enter(span);
+        self.layer.on_enter(span);
+    }
+    fn on_exit(&mut self, span: Span) {
+        self.inner.on_exit(span);
+        self.layer.on_exit(span);
+    }
+    fn on_close(&mut self, span: Span) {
+        self.inner.on_close(span);
+        self.layer.on_close(span);
+    }
+    fn on_event(&mut self, event: &Event) {
+        self.inner.on_event(event);
+        self.layer.on_event(event);
+    }
+    fn on_notification(&mut self, note: &Notification) {
+        self.inner.on_notification(note);
+        self.layer.on_notification(note);
+    }
+}
+
+impl<L: Layer> Layer for core::Option<L> {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        match self { core::Option::Some(layer) => layer.enabled(metadata), _ => true }
+    }
+    fn enabled_in(&self, metadata: &Metadata, span: bool, scope: &Scope) -> bool {
+        match self { core::Option::Some(layer) => layer.enabled_in(metadata, span, scope), _ => true }
+    }
+    fn event_enabled(&self, event: &Event, scope: &Scope) -> bool {
+        match self { core::Option::Some(layer) => layer.event_enabled(event, scope), _ => true }
+    }
+    fn accepts_span(&self, meta: &Metadata, fields: &Fields, scope: &Scope) -> bool {
+        match self { core::Option::Some(layer) => layer.accepts_span(meta, fields, scope), _ => true }
+    }
+    fn on_new_span(&mut self, span: Span, meta: &Metadata, fields: &Fields) {
+        if let core::Option::Some(layer) = self { layer.on_new_span(span, meta, fields); }
+    }
+    fn on_record(&mut self, span: Span, fields: &Fields) {
+        if let core::Option::Some(layer) = self { layer.on_record(span, fields); }
+    }
+    fn on_follows_from(&mut self, span: Span, prior: Span) {
+        if let core::Option::Some(layer) = self { layer.on_follows_from(span, prior); }
+    }
+    fn on_enter(&mut self, span: Span) {
+        if let core::Option::Some(layer) = self { layer.on_enter(span); }
+    }
+    fn on_exit(&mut self, span: Span) {
+        if let core::Option::Some(layer) = self { layer.on_exit(span); }
+    }
+    fn on_close(&mut self, span: Span) {
+        if let core::Option::Some(layer) = self { layer.on_close(span); }
+    }
+    fn on_event(&mut self, event: &Event) {
+        if let core::Option::Some(layer) = self { layer.on_event(event); }
+    }
+    fn on_notification(&mut self, note: &Notification) {
+        if let core::Option::Some(layer) = self { layer.on_notification(note); }
     }
 }
