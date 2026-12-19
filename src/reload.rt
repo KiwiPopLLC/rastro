@@ -1,0 +1,198 @@
+//! Replace a layer after installing its subscriber on the current thread.
+//! A handle keeps the allocation alive but never retains a dropped layer.
+use core::{mem, Option};
+use core::Option::{Some, None};
+use crate::{Metadata, Span, Fields, Notification};
+use crate::subscriber::{Scope, Event};
+
+#[derive(Drop)]
+pub enum Error { SubscriberGone, Busy, Storage }
+impl Error {
+    pub fn is_dropped(&self) -> bool { match self { Error::SubscriberGone => true, _ => false } }
+    pub fn is_busy(&self) -> bool { match self { Error::Busy => true, _ => false } }
+    // There is no cross-thread lock or unwind poisoning on this driver.
+    pub fn is_poisoned(&self) -> bool { false }
+}
+
+struct State<L> {
+    refs: usize,
+    live: bool,
+    busy: bool,
+    inner: Option<L>,
+}
+
+pub struct Layer<L> { ptr: *mut State<L> }
+pub struct Handle<L> { ptr: *mut State<L> }
+struct Access<L> { ptr: *mut State<L> }
+
+fn discard<T: Drop>(_value: T) {}
+
+// Every owner and handle holds one count. The caller still owns a count
+// during cleanup, including while running a user destructor. Nested drops
+// see either a busy slot or a dead, empty slot.
+fn cleanup<L: Drop>(p: *mut State<L>) {
+    unsafe {
+        if !(*p).live && !(*p).busy {
+            discard(mem::replace(&mut (*p).inner, None));
+        }
+    }
+}
+
+fn release<L: Drop>(p: *mut State<L>) {
+    unsafe {
+        (*p).refs -= 1;
+        if (*p).refs == 0 {
+            let size = ((mem::size_of::<State<L>>() + 4095) / 4096) * 4096;
+            // The last count cannot go away during access. The owner
+            // already emptied the slot or deferred that to Access::drop.
+            mem::unmap_pages(p as *mut u8, size);
+        }
+    }
+}
+
+impl<L: Drop> Drop for Layer<L> {
+    fn drop(&mut self) {
+        unsafe { (*self.ptr).live = false; }
+        cleanup(self.ptr);
+        release(self.ptr);
+    }
+}
+impl<L: Drop> Drop for Handle<L> {
+    fn drop(&mut self) { release(self.ptr); }
+}
+impl<L: Drop> Drop for Access<L> {
+    fn drop(&mut self) {
+        unsafe { (*self.ptr).busy = false; }
+        cleanup(self.ptr);
+    }
+}
+
+// Access is private and never returned to user code. Each operation
+// borrows a counted owner or handle until its guard has been dropped.
+fn access<L: Drop>(p: *mut State<L>) -> Result<Access<L>, Error> {
+    unsafe {
+        if !(*p).live { return Err(Error::SubscriberGone); }
+        if (*p).busy { return Err(Error::Busy); }
+        (*p).busy = true;
+    }
+    Ok(Access { ptr: p })
+}
+impl<L: Drop> Access<L> {
+    fn slot(&mut self) -> &mut Option<L> {
+        // Only one access guard can exist. Reentrant operations inspect
+        // only the disjoint header until this borrow ends.
+        unsafe { &mut (*self.ptr).inner }
+    }
+}
+
+fn retain<L: Drop>(p: *mut State<L>) -> Result<Handle<L>, Error> {
+    unsafe {
+        if (*p).refs == 18446744073709551615 { return Err(Error::Storage); }
+        (*p).refs += 1;
+    }
+    Ok(Handle { ptr: p })
+}
+
+impl<L: Drop> Layer<L> {
+    pub fn new(inner: L) -> Result<(Self, Handle<L>), Error> {
+        let size = mem::size_of::<State<L>>();
+        if size > 18446744073709547520 || mem::align_of::<State<L>>() > 4096 {
+            return Err(Error::Storage);
+        }
+        let bytes = ((size + 4095) / 4096) * 4096;
+        let ptr = unsafe { mem::map_pages(bytes) } as *mut State<L>;
+        if mem::addr(ptr) == 0 { return Err(Error::Storage); }
+        // Initialize the entire slot before publishing either reference.
+        unsafe { mem::store(ptr, State { refs: 2, live: true, busy: false, inner: Some(inner) }); }
+        Ok((Layer { ptr }, Handle { ptr }))
+    }
+    pub fn handle(&self) -> Result<Handle<L>, Error> { retain(self.ptr) }
+}
+
+impl<L: Drop> Handle<L> {
+    pub fn try_clone(&self) -> Result<Self, Error> { retain(self.ptr) }
+
+    pub fn reload(&self, next: L) -> Result<(), Error> {
+        let mut guard = match access(self.ptr) { Ok(g) => g, Err(e) => return Err(e) };
+        let old = mem::replace(guard.slot(), Some(next));
+        discard(old);
+        Ok(())
+    }
+
+    pub fn modify(&self, f: fn(&mut L)) -> Result<(), Error> {
+        let mut guard = match access(self.ptr) { Ok(g) => g, Err(e) => return Err(e) };
+        match guard.slot() {
+            Some(layer) => { f(layer); Ok(()) }
+            None => Err(Error::SubscriberGone),
+        }
+    }
+
+    /// Pass explicit state to a noncapturing update callback.
+    pub fn modify_with<C: Drop, R: 'static>(&self, state: C, f: fn(&mut L, C) -> R) -> Result<R, Error> {
+        let mut guard = match access(self.ptr) { Ok(g) => g, Err(e) => return Err(e) };
+        match guard.slot() {
+            Some(layer) => Ok(f(layer, state)),
+            None => Err(Error::SubscriberGone),
+        }
+    }
+
+    pub fn with_current<R: 'static>(&self, f: fn(&L) -> R) -> Result<R, Error> {
+        let mut guard = match access(self.ptr) { Ok(g) => g, Err(e) => return Err(e) };
+        match guard.slot() {
+            Some(layer) => Ok(f(layer)),
+            None => Err(Error::SubscriberGone),
+        }
+    }
+}
+
+/// Make an independent snapshot. The bootstrap core has no Clone trait.
+pub trait Snapshot { fn snapshot(&self) -> Self; }
+
+impl<L: core::Copy> Snapshot for L {
+    fn snapshot(&self) -> Self { *self }
+}
+
+impl Snapshot for crate::EnvFilter {
+    fn snapshot(&self) -> Self { self.clone() }
+}
+
+impl<L: Drop + Snapshot> Handle<L> {
+    pub fn clone_current(&self) -> Option<L> {
+        let mut guard = match access(self.ptr) { Ok(g) => g, Err(_) => return None };
+        match guard.slot() { Some(layer) => Some(layer.snapshot()), None => None }
+    }
+}
+
+macro_rules! observe {
+    ($name:ident, $($arg:ident: $ty:ty),+) => {
+        fn $name(&mut self, $($arg: $ty),+) {
+            if let Ok(mut guard) = access(self.ptr) {
+                if let Some(layer) = guard.slot() { layer.$name($($arg),+); }
+            }
+        }
+    };
+}
+
+macro_rules! check {
+    ($name:ident, $($arg:ident: $ty:ty),+) => {
+        fn $name(&self, $($arg: $ty),+) -> bool {
+            let mut guard = match access(self.ptr) { Ok(g) => g, Err(_) => return false };
+            match guard.slot() { Some(layer) => layer.$name($($arg),+), None => false }
+        }
+    };
+}
+
+impl<L: crate::layer::Layer + Drop> crate::layer::Layer for Layer<L> {
+    check!(enabled, meta: &Metadata);
+    check!(enabled_in, meta: &Metadata, span: bool, scope: &Scope);
+    check!(event_enabled, event: &Event, scope: &Scope);
+    check!(accepts_span, meta: &Metadata, fields: &Fields, scope: &Scope);
+    observe!(on_new_span, span: Span, meta: &Metadata, fields: &Fields);
+    observe!(on_record, span: Span, fields: &Fields);
+    observe!(on_follows_from, span: Span, prior: Span);
+    observe!(on_enter, span: Span);
+    observe!(on_exit, span: Span);
+    observe!(on_close, span: Span);
+    observe!(on_event, event: &Event);
+    observe!(on_notification, note: &Notification);
+}

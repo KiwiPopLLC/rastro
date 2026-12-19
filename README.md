@@ -269,6 +269,47 @@ evaluation. After the subscriber accepts a notification, observers run
 from the innermost layer out. Reloading a filter preserves exit and close
 notifications for registered spans. See the [layer tests](tests/layers.rt).
 
+### Reloading an installed layer
+
+Wrap an individual filter or observer before installing it. Keep the
+handle to change the layer without borrowing the dispatcher.
+
+```rust
+use rastro::{Dispatch, LevelFilter, Registry, reload};
+use rastro::layer::SubscriberExt;
+
+fn example() -> Result<(), reload::Error> {
+    let (layer, handle) = match reload::Layer::new(LevelFilter::WARN) {
+        Ok(pair) => pair, Err(e) => return Err(e),
+    };
+    let dispatch = Dispatch::new(Registry::<8>::new().with(layer));
+    if let Err(e) = handle.reload(LevelFilter::DEBUG) { return Err(e); }
+    // The next enabled check on dispatch observes DEBUG.
+    Ok(())
+}
+```
+
+* `Layer::new` allocates page-rounded storage. It returns a layer and
+  a weak handle or `Error::Storage`. Obtain additional handles with
+  `layer.handle()` or `handle.try_clone()`. Both return a result.
+* `reload` replaces the layer. `modify` updates it through a function
+  pointer. `modify_with` passes explicit state to the callback.
+  `with_current` reads the layer and returns an owned result.
+  `clone_current` supports copyable layers and the `Snapshot` trait.
+  An `EnvFilter` snapshot copies directives and starts without span
+  bindings, like a new filter.
+* All operations stay on the installing thread. Recursive access returns
+  `Error::Busy`. Checks made during an update return false and the
+  wrapped observer skips callbacks during that update. Avoid dispatching
+  inside update callbacks. There is no cross-thread lock to poison.
+* Dropping the subscriber releases the wrapped layer after any active
+  callback returns. Subsequent accesses return `Error::SubscriberGone`.
+  `clone_current` returns `None` for busy or dropped layers. Outstanding
+  handles keep the empty allocation until the last handle drops.
+
+See [the reload tests](tests/reload.rt) for scoped installation,
+field filters, lifecycle delivery and reentrant destruction.
+
 ## Span guards and formatted output
 
 `span.entered(&mut dispatch)` returns an `Entered` guard after registering

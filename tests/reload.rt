@@ -1,0 +1,167 @@
+use core::Option::{Some, None};
+use rastro::{Dispatch, EnvFilter, Fields, Level, LevelFilter, Metadata, Notification, Registry, Span};
+use rastro::layer::{Layer, SubscriberExt};
+use rastro::reload::{self, Handle, Error};
+use rastro::util::SubscriberInitExt;
+use rastro::dispatcher::DefaultGuard;
+
+fn discard<T: Drop>(_v: T) {}
+fn info() -> bool {
+    match rastro::info!(b"db", b"query", Fields::new()) { Ok(true) => true, _ => false }
+}
+fn debug() -> bool {
+    match rastro::debug!(b"api", b"request", Fields::new()) { Ok(true) => true, _ => false }
+}
+fn raise(level: &mut LevelFilter) { *level = LevelFilter::DEBUG; }
+fn enabled(level: &LevelFilter) -> bool { level.enabled(Level::INFO) }
+
+fn levels() -> u8 {
+    let (layer, handle) = match reload::Layer::new(LevelFilter::OFF) { Ok(v) => v, _ => return 71 };
+    let other = match layer.handle() { Ok(h) => h, _ => return 72 };
+    let third = match other.try_clone() { Ok(h) => h, _ => return 73 };
+    let guard = match Registry::<8>::new().with(layer).set_default() { Ok(v) => v, _ => return 74 };
+    if info() || debug() { return 75; }
+    if let Err(_) = handle.reload(LevelFilter::INFO) { return 76; }
+    if !info() || debug() { return 77; }
+    match other.with_current(enabled) { Ok(true) => {}, _ => return 78 }
+    discard(handle);
+    if let Err(_) = third.modify(raise) { return 79; }
+    if !info() || !debug() { return 80; }
+    match other.clone_current() { Some(v) => if !v.enabled(Level::DEBUG) { return 81; }, None => return 82 }
+    discard(guard);
+    if let Some(_) = other.clone_current() { return 83; }
+    match third.reload(LevelFilter::ERROR) {
+        Err(e) => if !e.is_dropped() || e.is_poisoned() { return 84; }, _ => return 85,
+    }
+    match other.modify(raise) { Err(Error::SubscriberGone) => 0, _ => 86 }
+}
+
+fn env() -> u8 {
+    let (layer, handle) = match reload::Layer::new(EnvFilter::new(b"warn,api=debug")) { Ok(v) => v, _ => return 87 };
+    let guard = match Registry::<8>::new().with(layer).set_default() { Ok(v) => v, _ => return 88 };
+    if info() || !debug() { return 89; }
+    let snapshot = match handle.clone_current() { Some(v) => v, _ => return 112 };
+    if let Err(_) = handle.reload(EnvFilter::new(b"off,db=info")) { return 90; }
+    if !info() || debug() { return 91; }
+    if let Err(_) = handle.reload(snapshot) { return 113; }
+    if info() || !debug() { return 114; }
+    discard(guard);
+    match handle.reload(EnvFilter::new(b"trace")) { Err(Error::SubscriberGone) => 0, _ => 92 }
+}
+
+#[derive(Drop)]
+struct Counter { events: usize, notes: usize, spans: usize }
+impl Layer for Counter {
+    fn on_event(&mut self, _event: &rastro::subscriber::Event) { self.events += 1; }
+    fn on_notification(&mut self, _note: &Notification) { self.notes += 1; }
+    fn on_new_span(&mut self, _s: Span, _m: &Metadata, _f: &Fields) { self.spans += 1; }
+    fn on_enter(&mut self, _s: Span) { self.spans += 2; }
+    fn on_record(&mut self, _s: Span, _f: &Fields) { self.spans += 4; }
+    fn on_exit(&mut self, _s: Span) { self.spans += 8; }
+    fn on_close(&mut self, _s: Span) { self.spans += 16; }
+    fn on_follows_from(&mut self, _s: Span, _p: Span) { self.spans += 32; }
+}
+fn count(c: &Counter) -> usize { 10000 * c.events + 100 * c.notes + c.spans }
+fn observe() -> u8 {
+    let (layer, handle) = match reload::Layer::new(Counter { events: 0, notes: 0, spans: 0 }) {
+        Ok(v) => v, _ => return 93,
+    };
+    let mut d = Dispatch::new(Registry::<16>::new().with(layer));
+    let m = match Metadata::new(b"api", b"work", Level::INFO) { Ok(v) => v, _ => return 94 };
+    let a = Span::request(15);
+    let b = Span::request(16);
+    if let Err(_) = d.new_span(a, m, Fields::new()) { return 95; }
+    if let Err(_) = d.new_span(b, m, Fields::new()) { return 96; }
+    if let Err(_) = d.record_follows_from(b, a) { return 97; }
+    if let Err(_) = d.enter(b) { return 98; }
+    if let Err(_) = d.record(b, Fields::new()) { return 99; }
+    if let Err(_) = d.event(m, Fields::new()) { return 100; }
+    match handle.with_current(count) { Ok(10640) => {}, _ => return 101 }
+    if let Err(_) = handle.reload(Counter { events: 0, notes: 0, spans: 0 }) { return 102; }
+    if let Err(_) = d.exit(b) { return 103; }
+    if let Err(_) = d.try_close(b) { return 104; }
+    if let Err(_) = d.try_close(a) { return 105; }
+    match handle.with_current(count) { Ok(340) => 0, _ => 106 }
+}
+
+fn nested(level: &mut LevelFilter, args: (Handle<LevelFilter>, DefaultGuard)) -> bool {
+    let (other, owner) = args;
+    match other.reload(LevelFilter::WARN) { Err(e) => if !e.is_busy() { return false; }, _ => return false }
+    if info() { return false; }
+    discard(owner);
+    *level = LevelFilter::ERROR;
+    match other.with_current(enabled) { Err(Error::SubscriberGone) => true, _ => false }
+}
+
+fn reentrant() -> u8 {
+    let (layer, h) = match reload::Layer::new(LevelFilter::TRACE) { Ok(v) => v, _ => return 107 };
+    let other = match h.try_clone() { Ok(v) => v, _ => return 108 };
+    let guard = match Registry::<2>::new().with(layer).set_default() { Ok(g) => g, _ => return 109 };
+    match h.modify_with((other, guard), nested) { Ok(true) => {}, _ => return 110 }
+    match h.clone_current() { None => 0, _ => 111 }
+}
+
+pub fn run() -> u8 {
+    let rc = binding(); if rc != 0 { return rc; }
+    let rc = lifetime(); if rc != 0 { return rc; }
+    let rc = levels(); if rc != 0 { return rc; }
+    let rc = env(); if rc != 0 { return rc; }
+    let rc = observe(); if rc != 0 { return rc; }
+    reentrant()
+}
+
+// This test runs on the main driver and never transfers a probe to a worker.
+static DROPS: core::UnsafeCell<usize> = core::UnsafeCell::new(0);
+struct Probe { digit: usize }
+impl Layer for Probe {}
+impl Drop for Probe {
+    fn drop(&mut self) {
+        unsafe { *DROPS.get() = *DROPS.get() * 10 + self.digit; }
+    }
+}
+fn remove_owner(current: &mut Probe, owner: DefaultGuard) -> bool {
+    discard(owner);
+    // The active update holds the current layer alive through the callback.
+    if unsafe { *DROPS.get() } != 1 { return false; }
+    current.digit = 3;
+    true
+}
+fn lifetime() -> u8 {
+    let (layer, h) = match reload::Layer::new(Probe { digit: 1 }) { Ok(v) => v, _ => return 115 };
+    let guard = match Registry::<1>::new().with(layer).set_default() { Ok(g) => g, _ => return 116 };
+    if let Err(_) = h.reload(Probe { digit: 2 }) { return 117; }
+    if unsafe { *DROPS.get() } != 1 { return 118; }
+    match h.modify_with(guard, remove_owner) { Ok(true) => {}, _ => return 119 }
+    if unsafe { *DROPS.get() } != 13 { return 120; }
+    match h.reload(Probe { digit: 4 }) { Err(Error::SubscriberGone) => {}, _ => return 121 }
+    if unsafe { *DROPS.get() } != 134 { return 122; }
+    discard(h);
+    let (layer, weak) = match reload::Layer::new(Probe { digit: 5 }) { Ok(v) => v, _ => return 123 };
+    discard(weak);
+    discard(layer);
+    if unsafe { *DROPS.get() } != 1345 { return 124; }
+    0
+}
+
+fn binding() -> u8 {
+    let f = EnvFilter::new(b"warn,api[request{user=4}]=debug");
+    let (layer, h) = match reload::Layer::new(f) { Ok(v) => v, _ => return 125 };
+    let mut d = Dispatch::new(Registry::<16>::new().with(layer));
+    let root = Span::request(45);
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"user", rastro::Value::U64(4)) { return 126; }
+    match rastro::info_span!(d, root, b"api", b"request", fields) { Ok(true) => {}, _ => return 127 }
+    if let Err(_) = d.enter(root) { return 128; }
+    match rastro::debug!(d, b"db", b"work", Fields::new()) { Ok(true) => {}, _ => return 129 }
+    let fresh = match h.clone_current() { Some(v) => v, None => return 130 };
+    if let Err(_) = h.reload(fresh) { return 131; }
+    match rastro::debug!(d, b"db", b"work", Fields::new()) { Ok(false) => {}, _ => return 132 }
+    if let Err(_) = d.exit(root) { return 133; }
+    if let Err(_) = d.try_close(root) { return 134; }
+    match rastro::info_span!(d, root, b"api", b"request", fields) { Ok(true) => {}, _ => return 135 }
+    if let Err(_) = d.enter(root) { return 136; }
+    match rastro::debug!(d, b"db", b"work", Fields::new()) { Ok(true) => {}, _ => return 137 }
+    if let Err(_) = d.exit(root) { return 138; }
+    if let Err(_) = d.try_close(root) { return 139; }
+    0
+}

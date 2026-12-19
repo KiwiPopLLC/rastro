@@ -15,14 +15,22 @@ Use `fmt()` for the standard formatter. `fmt::Subscriber::new(writer)`
 starts with Rastro's original structured format. The two builders have
 different defaults.
 
+[Reload tests](tests/reload.rt) cover installed filters and observers.
+The [upstream reload test](https://github.com/tokio-rs/tracing/blob/c98e3b884d847d630acb2191043d2b2644d4713b/tracing-subscriber/tests/reload.rs)
+exercises layer and filter replacement. A comparison of live changes
+among six level filters produced 1,620 identical formatted lines across
+216 configurations.
+
 ## Remaining differences
 
 * Callers supply span IDs and explicitly close live spans. Copying a span
   handle does not extend its lifetime. The dispatcher tracks eight live
   spans and eight nested entries. Fields and metadata have fixed storage.
 * Field selectors use literal matching. Regex and 128-bit numeric
-  selectors, general runtime filter reload and automatic caller location
-  capture are outside the supported surface.
+  selectors and automatic caller location capture are unavailable.
+* Reload handles stay on one thread. Reentrant access returns a busy
+  error. Rastro checks the layer on each event and has no process-wide
+  callsite interest cache or maximum-level hint to rebuild.
 * The global default is installed on the main thread. Use a scoped
   subscriber on other native threads. Worker names, ANSI styling and
   pretty formatting may differ from Rust. Formatted lines are bounded

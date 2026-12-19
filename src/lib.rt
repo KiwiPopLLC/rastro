@@ -123,3 +123,4 @@ pub fn registry() -> SpanRegistry { SpanRegistry {} }
 impl subscriber::Subscriber for SpanRegistry {
     fn record(&mut self, _note: Notification) -> Result<(), subscriber::Error> { Ok(()) }
 }
+pub mod reload;

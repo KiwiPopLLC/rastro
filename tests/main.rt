@@ -1,3 +1,4 @@
+mod reload;
 mod threads;
 mod guards;
 mod writers;
@@ -86,6 +87,7 @@ fn main() -> u8 {
     let status = output::run();
     if status != 0 { return status; }
     let guard_code = guards::run(); if guard_code != 0 { return guard_code; }
+    let reload_code = reload::run(); if reload_code != 0 { return reload_code; }
     let n = defaults::run(); if n != 0 { return n; }
     threads::run()
 }
