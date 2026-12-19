@@ -48,6 +48,19 @@ with manual roots. Compared nested spans and events against tracing
 with full lifecycle output in 64 formatter configurations. All 1,208
 output lines matched after normalizing the source filename.
 
+[Modifier tests](tests/modifiers.rt) exercise the
+[tracing field adapters](https://github.com/tokio-rs/tracing/blob/c98e3b884d847d630acb2191043d2b2644d4713b/tracing-core/src/field.rs)
+and visitor callbacks. After normalizing source paths, 928 event output
+lines and 1,208 span lifecycle lines matched the Rust formatters. Debug
+and Display each matched 12,195 filter decisions in regex and literal
+modes. Inputs used at most 46 bytes to leave room for Debug quotes.
+For 10,000 pairs of binary32 and binary64 values, all 40,000 renderings
+matched Rust within the 48-byte limit or returned the expected overflow
+when the Rust output was longer.
+Ravel JSON parsed all 337 JSON records from these event and span checks
+and the README example. The example preserved the numeric count,
+the display string and the quoted Debug string as separate values.
+
 ## Remaining differences
 
 * IDs are local to a dispatcher. Callers explicitly close live spans. Copying a span
@@ -57,8 +70,10 @@ output lines matched after normalizing the source filename.
   flags, counted repetition, class set operations and general escape
   syntax are outside that subset. Debug comparisons cover common string
   escapes. Arbitrary byte-array debug matching is unavailable.
-* Macro fields support identifier keys and typed expressions. Rust
-  formatting, implicit debug and display modifiers are unavailable.
+* Macro fields use identifier keys. Debug and Display support
+  `FieldValue` types. Messages accept literals without Rust format
+  interpolation. Nonprinting Unicode escaping can differ. Byte arrays
+  use the decimal Debug representation for either modifier.
   File and module metadata exceeding 48 bytes is omitted. Oversized
   generated names fall back to a short label.
 * Reload handles stay on one thread. Reentrant access returns a busy

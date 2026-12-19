@@ -1,0 +1,100 @@
+use rastro::{Value, Field, Text, Visit, Fields};
+use rastro::field::{debug, display};
+use rastro::subscriber::Error;
+
+fn same<const N: usize, const M: usize>(fields: &Fields, key: &[u8; N], expected: &[u8; M]) -> bool {
+    match fields.get(key) { Ok(Value::Debug(t)) => t.is(expected), _ => false }
+}
+
+pub fn run() -> u8 {
+    if !matches(b"[work{x=^kiwi$}]=debug", false, true, true) { return 23; }
+    if !matches(b"[work{x=^kiwi$}]=debug", true, true, false) { return 24; }
+    if !matches(b"[work{x=\"kiwi\"}]=debug", true, false, true) { return 25; }
+    if !matches(b"[work{x=kiwi}]=debug", false, false, true) { return 26; }
+    let name = "test";
+    let count = 23u64;
+    let f = match rastro::fields!(?name, %count, user = %name, value = ?count, flag = true,) {
+        Ok(f) => f, _ => return 1,
+    };
+    if !same(&f, b"name", b"\"test\"") || !same(&f, b"count", b"23") { return 2; }
+    if !same(&f, b"user", b"test") || !same(&f, b"value", b"23") { return 3; }
+    let mut visitor = Counts { typed: 0, formatted: 0 };
+    f.visit(&mut visitor);
+    if visitor.formatted != 4 || visitor.typed != 1 { return 4; }
+    let wrapped = match rastro::fields!(s = debug("a\t\n\""), data = debug(b"AZ"), n = display(-2i64),
+        d = %0.00000001f64, f = ?0.1f32, neg = %-0.0f64) { Ok(v) => v, _ => return 5 };
+    if !same(&wrapped, b"s", b"\"a\\t\\n\\\"\"") || !same(&wrapped, b"data", b"[65, 90]") { return 6; }
+    if !same(&wrapped, b"n", b"-2") || !same(&wrapped, b"d", b"0.00000001") { return 7; }
+    if !same(&wrapped, b"f", b"0.1") || !same(&wrapped, b"neg", b"-0") { return 8; }
+    let mut calls = 0u32;
+    match rastro::fields!(a = ?"12345678901234567890123456789012345678901234567", b = %tick(&mut calls)) {
+        Err(Error::TextTooLong) => {}, _ => return 9,
+    }
+    if calls != 0 { return 10; }
+    match rastro::fields!(a = ?"1234567890123456789012345678901234567890123456") {
+        Ok(_) => {}, _ => return 11,
+    }
+    match rastro::fields!(d = %f64::from_bits(1)) { Err(Error::TextTooLong) => {}, _ => return 12 }
+    let mut d = rastro::Dispatch::new(rastro::Registry::<8>::new());
+    let code = rastro::dispatcher::with_default(&mut d, emit);
+    if code != 0 { return code; }
+    let log = d.subscriber();
+    match log.get(0) {
+        Ok(rastro::Notification::NewSpan(_, _, values)) => {
+            if !same(values, b"task", b"\"upload\"") || !same(values, b"id", b"1") { return 13; }
+        },
+        _ => return 14,
+    }
+    match log.get(1) {
+        Ok(rastro::Notification::Event(e)) => {
+            if !same(&e.fields, b"task", b"upload") || !same(&e.fields, b"id", b"2") { return 15; }
+            match e.fields.iter().next() {
+                core::Option::Some(f) => if !f.name.is(b"message") { return 16; },
+                _ => return 17,
+            }
+        },
+        _ => return 18,
+    }
+    0
+}
+
+#[derive(Drop)]
+struct Counts { typed: u32, formatted: u32 }
+impl Visit for Counts {
+    fn record(&mut self, field: &Field) { self.typed += 1; }
+    fn record_debug(&mut self, field: &Field, value: &Text) { self.formatted += 1; }
+}
+
+fn tick(calls: &mut u32) -> u32 { *calls += 1; *calls }
+
+fn emit() -> u8 {
+    let mut calls = 0u32;
+    let task = "upload";
+    let s = match rastro::info_span!("job", ?task, id = %tick(&mut calls)) {
+        Ok(v) => v, _ => return 19,
+    };
+    match rastro::info!(target: "api", parent: rastro::subscriber::Parent::Span(s),
+        %task, id = ?tick(&mut calls), "accepted") { Ok(true) => {}, _ => return 20 }
+    if calls != 2 { return 21; }
+    if let Err(_) = s.try_close() { return 22; }
+    0
+}
+
+fn matches<const N: usize>(selector: &[u8; N], debug: bool, regex: bool, expected: bool) -> bool {
+    use rastro::layer::SubscriberExt;
+    let filter = match rastro::EnvFilter::builder().with_regex(regex).parse(selector) {
+        Ok(f) => f, _ => return false,
+    };
+    let mut d = rastro::Dispatch::new(rastro::Registry::<8>::new().with(filter));
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record_formatted("x", &"kiwi", debug) { return false; }
+    let id = rastro::Span::request(42);
+    match rastro::info_span!(d, id, b"api", b"work", fields) { Ok(true) => {}, _ => return false }
+    if let Err(_) = d.enter(id) { return false; }
+    let ok = match rastro::debug!(d, b"api", b"inside", Fields::new()) {
+        Ok(v) => v == expected, _ => false,
+    };
+    if let Err(_) = d.exit(id) { return false; }
+    if let Err(_) = d.try_close(id) { return false; }
+    ok
+}

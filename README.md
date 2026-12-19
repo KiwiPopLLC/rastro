@@ -77,6 +77,37 @@ fn record() -> Result<bool, rastro::subscriber::Error> {
 
 See [compiled macro examples](tests/callsites.rt).
 
+### Debug and display fields
+
+Use `?` for Debug and `%` for Display. A final literal becomes the
+message and is visited first. For example, the following call records
+the count twice so a JSON consumer can see the difference.
+
+```rattle
+fn log_job() -> Result<bool, rastro::subscriber::Error> {
+    let user = "kiwi";
+    let count = 3u32;
+    rastro::info!(?user, count = count, label = %count, "queued")
+}
+```
+
+The corresponding JSON fields are
+`{"message":"queued","user":"\"kiwi\"","count":3,"label":"3"}`.
+Use `%user` for plain text without the inner quotes. Both modifiers work
+on expressions and in span macros. `field::debug(value)` and
+`field::display(value)` wrap a value for later recording.
+`Fields::record_formatted(key, &value, debug)` borrows it instead.
+Implement `FieldValue::formatted` to customize a type's rendering.
+
+Both modifiers produce `Value::Debug(Text)` and call
+`Visit::record_debug`. Update exhaustive matches on `Value` accordingly.
+The default visitor forwards to `record`. A field selector compares
+the rendered text, including any Debug quotes. Floats use the original
+precision. Display uses fixed decimal notation. A byte array renders as
+a decimal list for either modifier. Rendering must fit 48 bytes including
+quotes and escapes. Overflow returns `Error::TextTooLong` and skips the
+remaining fields. See [modifier tests](tests/modifiers.rt).
+
 ## Structured subscribers
 
 Use `Dispatch::new(Registry::<16>::new()).with_max_level(LevelFilter::INFO)`

@@ -431,6 +431,9 @@ impl Line {
             if b == b'"' || b == b'\\' {
                 self.byte(b'\\');
                 self.byte(b);
+            } else if self.standard && self.json && (b == 8 || b == 9 || b == 10 || b == 12 || b == 13) {
+                self.byte(92);
+                self.byte(match b { 8 => b'b', 9 => b't', 10 => b'n', 12 => b'f', _ => b'r' });
             } else if b < 32 || b > 126 {
                 let width = utf8_width(value, i);
                 if width > 0 {
@@ -556,6 +559,7 @@ impl Line {
             Value::I128(v) => if *v < 0 { self.wide((-(*v + 1)) as u128 + 1, true); }
                 else { self.wide(*v as u128, false); },
             Value::Bytes(v) => self.hex_bytes(v),
+            Value::Debug(t) => if self.json { self.quoted(t); } else { self.plain(t); },
             Value::Text(t) => self.quoted(t),
         }
     }

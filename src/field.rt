@@ -71,7 +71,7 @@ pub use self::Value::Empty;
 pub enum Value {
     Empty,
     U64(u64), Signed(isize), Bool(bool), Text(Text),
-    F64(f64), U128(u128), I128(i128), Bytes(Text),
+    F64(f64), U128(u128), I128(i128), Bytes(Text), Debug(Text),
 }
 
 #[derive(Copy, Drop)]
@@ -90,6 +90,7 @@ pub trait Visit {
     fn record_i128(&mut self, field: &Field, value: i128) { self.record(field); }
     fn record_u128(&mut self, field: &Field, value: u128) { self.record(field); }
     fn record_bytes(&mut self, field: &Field, value: &Text) { self.record(field); }
+    fn record_debug(&mut self, field: &Field, value: &Text) { self.record(field); }
     fn record_str(&mut self, field: &Field, value: &Text) { self.record(field); }
 }
 
@@ -188,6 +189,7 @@ impl Fields {
                     Value::F64(v) => visitor.record_f64(f, v),
                     Value::I128(v) => visitor.record_i128(f, v),
                     Value::Bytes(v) => visitor.record_bytes(f, &v),
+                    Value::Debug(v) => visitor.record_debug(f, &v),
                     Value::Text(v) => visitor.record_str(f, &v),
                 }
             }
@@ -311,6 +313,13 @@ impl Text {
 /// retained by Fields::record. Custom conversions can reject a value.
 pub trait FieldValue {
     fn field_value(&self) -> Result<Value, Error>;
+
+    fn formatted(&self, debug: bool) -> Result<Text, Error> {
+        match self.field_value() {
+            Ok(value) => render(&value, debug),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 impl FieldValue for Value {
@@ -344,7 +353,11 @@ numbers!(U64, u64, u8, u16, u32, u64, usize);
 numbers!(Signed, isize, i8, i16, i32, i64, isize);
 numbers!(I128, i128, i128);
 numbers!(U128, u128, u128);
-numbers!(F64, f64, f32, f64);
+numbers!(F64, f64, f64);
+impl FieldValue for f32 {
+    fn field_value(&self) -> Result<Value, Error> { Ok(Value::from_f32(*self)) }
+    fn formatted(&self, debug: bool) -> Result<Text, Error> { crate::float::modified(*self as f64, true, debug) }
+}
 
 impl Fields {
     pub fn record_value<T: FieldValue>(&mut self, key: &str, value: &T) -> Result<(), Error> {
@@ -367,4 +380,109 @@ impl<'a, const N: usize> MetadataText for &'a [u8; N] {
 }
 impl Text {
     pub fn from_name<T: MetadataText>(value: T) -> Result<Text, Error> { value.metadata_text() }
+}
+
+/// These adapters record the rendered text through Visit::record_debug.
+/// Keep the value until recording so construction itself cannot fail.
+#[derive(Drop)]
+pub struct DebugValue<T> { value: T }
+#[derive(Drop)]
+pub struct DisplayValue<T> { value: T }
+
+pub fn debug<T: FieldValue>(value: T) -> DebugValue<T> { DebugValue { value } }
+pub fn display<T: FieldValue>(value: T) -> DisplayValue<T> { DisplayValue { value } }
+
+impl<T: FieldValue> FieldValue for DebugValue<T> {
+    fn field_value(&self) -> Result<Value, Error> { formatted(&self.value, true) }
+}
+impl<T: FieldValue> FieldValue for DisplayValue<T> {
+    fn field_value(&self) -> Result<Value, Error> { formatted(&self.value, false) }
+}
+
+fn formatted<T: FieldValue>(value: &T, debug: bool) -> Result<Value, Error> {
+    match value.formatted(debug) { Ok(t) => Ok(Value::Debug(t)), Err(e) => Err(e) }
+}
+
+impl Fields {
+    /// A trailing event message is visited before its structured fields.
+    pub fn with_message(&self, message: &str) -> Result<Fields, Error> {
+        let mut fields = Fields::new();
+        if let Err(e) = fields.record_value("message", &message) { return Err(e); }
+        match fields.merge(self) { Ok(()) => Ok(fields), Err(e) => Err(e) }
+    }
+
+    pub fn record_formatted<T: FieldValue>(&mut self, key: &str, value: &T, debug: bool)
+        -> Result<(), Error> {
+        match formatted(value, debug) {
+            Ok(v) => self.record_value(key, &v),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Text {
+    // tracing-subscriber's literal Debug matcher accepts a prefix.
+    pub(crate) fn matches_prefix(&self, pattern: &Text) -> bool {
+        if self.len > pattern.len { return false; }
+        let mut i = 0usize;
+        while i < self.len {
+            if self.bytes[i] != pattern.bytes[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    fn append(&mut self, b: u8) {
+        if self.len < 48 { self.bytes[self.len] = b; }
+        if self.len < 49 { self.len += 1; }
+    }
+
+    fn debug_text(&self, bytes: bool) -> Result<Text, Error> {
+        let mut out = Text { bytes: [0u8; 48], len: 0 };
+        out.append(if bytes { b'[' } else { 34u8 });
+        let mut i = 0usize;
+        while i < self.len {
+            let b = self.bytes[i];
+            if bytes {
+                if i != 0 { out.append(b','); out.append(b' '); }
+                let digits = Text::wide(b as u128, false);
+                let mut j = 0usize;
+                while j < digits.len { out.append(digits.bytes[j]); j += 1; }
+            } else {
+                let escaped = match b {
+                    0 => b'0', 9 => b't', 10 => b'n', 13 => b'r', 34 => 34u8, 92 => 92u8, _ => 0u8,
+                };
+                if escaped != 0 { out.append(92); out.append(escaped); }
+                else if b < 32 || b == 127 {
+                    out.append(92); out.append(b'u'); out.append(b'{');
+                    let hex = b"0123456789abcdef";
+                    if b >= 16 { out.append(hex[(b >> 4) as usize]); }
+                    out.append(hex[(b & 15) as usize]); out.append(b'}');
+                } else { out.append(b); }
+            }
+            i += 1;
+        }
+        out.append(if bytes { b']' } else { 34u8 });
+        if out.len > 48 { Err(Error::TextTooLong) } else { Ok(out) }
+    }
+}
+
+fn render(value: &Value, debug: bool) -> Result<Text, Error> {
+    match value {
+        Value::Empty => Err(Error::Missing),
+        Value::Debug(t) => Ok(*t),
+        Value::Text(t) => if debug { t.debug_text(false) } else { Ok(*t) },
+        Value::Bytes(t) => t.debug_text(true),
+        Value::Bool(b) => if *b { Text::new(b"true") } else { Text::new(b"false") },
+        Value::U64(n) => Ok(Text::wide(*n as u128, false)),
+        Value::U128(n) => Ok(Text::wide(*n, false)),
+        Value::Signed(n) => signed_text(*n as i128),
+        Value::I128(n) => signed_text(*n),
+        Value::F64(f) => crate::float::modified(*f, false, debug),
+    }
+}
+
+fn signed_text(n: i128) -> Result<Text, Error> {
+    if n < 0 { Ok(Text::wide((-(n + 1)) as u128 + 1, true)) }
+    else { Ok(Text::wide(n as u128, false)) }
 }

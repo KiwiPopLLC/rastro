@@ -66,6 +66,7 @@ fn add(n: &mut u32) -> u32 { *n += 1; *n }
 fn emit_fields() -> u8 {
     let mut n = 0u32;
     match rastro::debug!(n = add(&mut n)) { Ok(false) => {}, _ => return 232 }
+    match rastro::debug!(a = ?add(&mut n), b = %add(&mut n)) { Ok(false) => {}, _ => return 232 }
     match rastro::info!(user = "kiwi", count = add(&mut n), ok = true, time = -9i64) {
         Ok(true) => {}, _ => return 233,
     }

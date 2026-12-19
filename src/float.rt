@@ -23,6 +23,28 @@ impl Digits {
         }
     }
 
+    // Display uses fixed notation even where Debug chooses an exponent.
+    fn display(&self, negative: bool) -> Result<Text, Error> {
+        let mut buf = [0u8; 48];
+        let mut i = 0usize;
+        if negative { buf[0] = b'-'; i += 1; }
+        let mut place = if self.order < 0 { 0i32 } else { self.order };
+        let last = self.order + 1 - self.len as i32;
+        while place >= 0 || place >= last {
+            if place == -1 {
+                if i == 48 { return Err(Error::TextTooLong); }
+                buf[i] = b'.';
+                i += 1;
+            }
+            if i == 48 { return Err(Error::TextTooLong); }
+            buf[i] = if place > self.order || place < last { b'0' }
+                else { self.data[(self.order - place) as usize] };
+            i += 1;
+            place -= 1;
+        }
+        Text::from_prefix(&buf, i)
+    }
+
     fn write(&self, negative: bool, json: bool) -> Result<Text, Error> {
         let mut buf = [0u8; 32];
         let mut i = 0usize;
@@ -69,6 +91,14 @@ impl Digits {
 }
 
 pub(super) fn format(value: f64, json: bool) -> Result<Text, Error> {
+    convert(value, json, false, false)
+}
+
+pub(super) fn modified(value: f64, single: bool, debug: bool) -> Result<Text, Error> {
+    convert(value, false, single, !debug)
+}
+
+fn convert(value: f64, json: bool, single: bool, display: bool) -> Result<Text, Error> {
     let bits = value.to_bits();
     let negative = bits & SIGN != 0;
     let magnitude = bits & (SIGN - 1);
@@ -79,18 +109,22 @@ pub(super) fn format(value: f64, json: bool) -> Result<Text, Error> {
         return Text::new(b"inf");
     }
     if magnitude == 0 {
+        if display { return if negative { Text::new(b"-0") } else { Text::new(b"0") }; }
         if negative { return Text::new(b"-0.0"); }
         return Text::new(b"0.0");
     }
-    let unit = 1u64 << 52u32;
-    let field = (magnitude >> 52u32) as i32;
-    let mut m = magnitude & (unit - 1);
+    let fraction = if single { 23u32 } else { 52u32 };
+    let bias = if single { 127i32 } else { 1023i32 };
+    let mantissa = if single { ((value as f32).to_bits() & 2147483647) as u64 } else { magnitude };
+    let unit = 1u64 << fraction;
+    let field = (mantissa >> fraction) as i32;
+    let mut m = mantissa & (unit - 1);
     let narrow = field > 1 && m == 0;
-    let mut exp = 1 - 1023i32;
-    if field != 0 { m += unit; exp = field - 1023i32; }
+    let mut exp = 1 - bias;
+    if field != 0 { m += unit; exp = field - bias; }
     let inclusive = m & 1 == 0;
     // Scale by four to make both half-ULP margins integral.
-    exp -= 52i32 + 2;
+    exp -= fraction as i32 + 2;
     let mut a = Big::new(4 * m);
     let mut b = Big::new(1);
     let mut low = Big::new(if narrow { 1 } else { 2 });
@@ -139,6 +173,7 @@ pub(super) fn format(value: f64, json: bool) -> Result<Text, Error> {
             // Debug rounds exact ties up, serde_json to even.
             let cmp = a.cmp(&gap);
             if up && (!down || cmp > 0 || (cmp == 0 && (!json || digit & 1 != 0))) { out.round_up(); }
+            if display { return out.display(negative); }
             return out.write(negative, json);
         }
         a.mul_add(10, 0);

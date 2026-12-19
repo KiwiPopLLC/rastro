@@ -119,7 +119,7 @@ impl Line {
         }
     }
 
-    fn plain(&mut self, text: &Text) {
+    pub(super) fn plain(&mut self, text: &Text) {
         let mut i = 0usize;
         while i < text.len() {
             let b = text.bytes()[i];
