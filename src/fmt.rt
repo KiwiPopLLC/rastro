@@ -425,6 +425,7 @@ impl Line {
 
 impl Visit for Line {
     fn record(&mut self, field: &Field) {
+        if let Value::Empty = field.value { return; }
         if self.json {
             if !self.first { self.byte(b','); }
         } else { self.byte(b' '); }
@@ -432,6 +433,7 @@ impl Visit for Line {
         self.quoted(&field.name);
         if self.json { self.byte(b':'); } else { self.byte(b'='); }
         match &field.value {
+            Value::Empty => {},
             Value::Bool(v) => if *v { self.raw(b"true"); } else { self.raw(b"false"); },
             Value::U64(v) => self.unsigned(*v),
             Value::Signed(v) => self.signed(*v),

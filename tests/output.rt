@@ -107,6 +107,7 @@ fn location() -> u8 {
 }
 
 pub fn run() -> u8 {
+    let empty = declared(); if empty != 0 { return empty; }
     let loc = location();
     if loc != 0 { return loc; }
     let code = timers();
@@ -255,4 +256,34 @@ fn timers() -> u8 {
     if !equal(plain.subscriber().writer(),
         b"{\"kind\":\"event\",\"level\":\"INFO\",\"name\":\"response\",\"fields\":{}}\n") { return 143; }
     0
+}
+
+fn declared() -> u8 {
+    let sink = Subscriber::new(Buffer::<512>::new()).json().with_target(false)
+        .with_level(false).with_current_span(true);
+    let mut d = Dispatch::new(sink);
+    let root = Span::request(3);
+    let mut request = Fields::new();
+    if let Err(_) = request.declare(b"code") { return 155; }
+    if !request.has_field(b"code") || request.has_field(b"missing") { return 156; }
+    if let Err(_) = rastro::info_span!(d, root, b"api", b"request", request) { return 157; }
+    let mut data = Fields::new();
+    if let Err(_) = data.record(b"pending", Value::Empty) { return 158; }
+    if let Err(_) = data.record(b"ready", Value::Bool(false)) { return 159; }
+    {
+        let mut guard = match root.entered(&mut d) { Ok(g) => g, _ => return 160 };
+        if let Err(_) = rastro::info!(guard, b"api", b"one", data) { return 161; }
+    }
+    let mut updated = Fields::new();
+    if let Err(_) = updated.record(b"code", Value::U64(201)) { return 162; }
+    if let Err(_) = d.record(root, updated) { return 163; }
+    if let Err(_) = d.record(root, request) { return 164; }
+    if let Err(_) = data.record(b"ready", Value::Bool(true)) { return 165; }
+    {
+        let mut guard = match root.entered(&mut d) { Ok(g) => g, _ => return 166 };
+        if let Err(_) = rastro::info!(guard, b"api", b"two", data) { return 167; }
+    }
+    let lines = b"{\"kind\":\"event\",\"name\":\"one\",\"trace_id\":3,\"span_id\":1,\"parent_id\":0,\"fields\":{\"ready\":false},\"span\":{\"name\":\"request\"}}\n{\"kind\":\"event\",\"name\":\"two\",\"trace_id\":3,\"span_id\":1,\"parent_id\":0,\"fields\":{\"ready\":true},\"span\":{\"code\":201,\"name\":\"request\"}}\n";
+    if !equal(d.subscriber().writer(), lines) { return 168; }
+    match d.try_close(root) { Ok(_) => 0, _ => 169 }
 }

@@ -44,8 +44,11 @@ impl Text {
     }
 }
 
+pub use self::Value::Empty;
+
 #[derive(Copy, Drop)]
 pub enum Value {
+    Empty,
     U64(u64), Signed(isize), Bool(bool), Text(Text),
     U128(u128), I128(i128), Bytes(Text),
 }
@@ -81,6 +84,14 @@ impl Fields {
     }
 
     /// Replace in place to preserve first-insertion order, even when full.
+    pub fn declare<const N: usize>(&mut self, key: &[u8; N]) -> Result<(), Error> {
+        self.record(key, Value::Empty)
+    }
+
+    pub fn has_field<const N: usize>(&self, key: &[u8; N]) -> bool {
+        match self.field(key) { core::Option::Some(_) => true, _ => false }
+    }
+
     pub fn record<const N: usize>(&mut self, key: &[u8; N], value: Value) -> Result<(), Error> {
         if N == 0 { return Err(Error::EmptyName); }
         let name = match Text::new(key) { Ok(n) => n, Err(e) => return Err(e) };
@@ -102,7 +113,11 @@ impl Fields {
         let mut i = 0usize;
         while i < self.len {
             if let Slot::Set(f) = &self.slots[i] {
-                if f.name.equals(&name) { break; }
+                if f.name.equals(&name) {
+                    // Empty declares a name but never erases a recorded value.
+                    if let Value::Empty = value { return Ok(()); }
+                    break;
+                }
             }
             i += 1;
         }
@@ -139,6 +154,7 @@ impl Fields {
         while i < self.len {
             if let Slot::Set(f) = &self.slots[i] {
                 match f.value {
+                    Value::Empty => {},
                     Value::Bool(v) => visitor.record_bool(f, v),
                     Value::Signed(v) => visitor.record_i64(f, v as i64),
                     Value::U64(v) => visitor.record_u64(f, v),

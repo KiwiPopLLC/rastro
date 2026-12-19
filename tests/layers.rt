@@ -189,6 +189,9 @@ fn event_fields() -> u8 {
     match rastro::debug!(d, b"api", b"skip", fields(&mut calls)) { Ok(false) => {}, _ => return 135 }
     if calls != 1 { return 136; }
     match rastro::debug!(d, b"api::v1", b"ok", user) { Ok(true) => {}, _ => return 137 }
+    let mut pending = Fields::new();
+    if let Err(_) = pending.record(b"user", rastro::field::Empty) { return 150; }
+    match rastro::debug!(d, b"api", b"declared", pending) { Ok(true) => {}, _ => return 151 }
     let f = match EnvFilter::try_new(b"debug,api[{user}]=off") { Ok(f) => f, _ => return 138 };
     let mut d = Dispatch::new(Registry::<4>::new().with(f));
     match rastro::debug!(d, b"api", b"skip", user) { Ok(false) => {}, _ => return 139 }

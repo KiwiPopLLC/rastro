@@ -407,3 +407,10 @@ locations are optional and supplied explicitly with `with_file(Text)`,
 The event macros do not capture call sites automatically. Enable
 `with_file(true)` and `with_line_number(true)` independently on the formatter
 for events and new spans. Missing locations are omitted in both output modes.
+
+`fields.declare(b"code")` and `fields.record(b"code", rastro::field::Empty)`
+reserve a field for a later value. Declarations count toward the six-field
+limit and appear in field iteration, `has_field` and presence filters.
+Visitors and formatters omit empty values. Recording Empty again leaves
+a previously recorded value intact. Exhaustive matches on `Value` must
+handle the new `Empty` variant.
