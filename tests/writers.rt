@@ -1,0 +1,143 @@
+use rastro::{Dispatch, EnvFilter, Fields, Level, LevelFilter, Metadata, Span};
+use rastro::fmt::{Buffer, FmtSpan, MakeWriterExt, Subscriber, Writer};
+use rastro::subscriber::Error;
+
+fn db(meta: &Metadata) -> bool { meta.target.is(b"db") }
+
+fn lines<const N: usize>(out: &Buffer<N>) -> usize {
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < out.len() {
+        if out.bytes()[i] == 10 { count += 1; }
+        i += 1;
+    }
+    count
+}
+
+fn routes() -> u8 {
+    let urgent = Buffer::<256>::new().with_max_level(Level::WARN);
+    let info = Buffer::<512>::new().with_max_level(Level::INFO);
+    let verbose = Buffer::<256>::new().with_min_level(Level::DEBUG);
+    let target = Buffer::<512>::new().with_filter(db);
+    let out = urgent.or_else(info.or_else(verbose)).and(Buffer::<1024>::new()).and(target);
+    let sub = Subscriber::new(Buffer::<1>::new()).with_span_events(FmtSpan::FULL)
+        .with_target(false).with_level(false).with_writer(out);
+    let mut d = Dispatch::new(sub);
+    if let Err(_) = rastro::error!(d, b"api", b"err", Fields::new()) { return 1; }
+    if let Err(_) = rastro::warn!(d, b"db", b"warn", Fields::new()) { return 2; }
+    if let Err(_) = rastro::info!(d, b"api", b"info", Fields::new()) { return 3; }
+    if let Err(_) = rastro::debug!(d, b"db", b"debug", Fields::new()) { return 4; }
+    if let Err(_) = rastro::trace!(d, b"api", b"trace", Fields::new()) { return 5; }
+    let span = Span::request(9);
+    match rastro::info_span!(d, span, b"db", b"query", Fields::new()) { Ok(true) => {}, _ => return 6 }
+    if let Err(_) = d.enter(span) { return 7; }
+    if let Err(_) = d.exit(span) { return 8; }
+    if let Err(_) = d.try_close(span) { return 9; }
+    let out = d.subscriber().writer();
+    let split = &out.a.a;
+    if lines(split.inner.inner()) != 2 || lines(split.fallback.inner.inner()) != 5
+        || lines(split.fallback.fallback.inner()) != 2 { return 10; }
+    if lines(&out.a.b) != 9 || lines(out.b.inner()) != 6 { return 11; }
+    if split.inner.inner().len() != 35 { return 12; }
+    0
+}
+
+fn nested() -> u8 {
+    let route = Buffer::<128>::new().with_min_level(Level::INFO)
+        .with_max_level(Level::INFO).or_else(Buffer::<128>::new());
+    let mut d = Dispatch::new(Subscriber::new(route));
+    // The outer max accepts WARN. The inner min drops it without fallback.
+    match rastro::warn!(d, b"db", b"skip", Fields::new()) { Ok(true) => {}, _ => return 13 }
+    if let Err(_) = rastro::info!(d, b"db", b"yes", Fields::new()) { return 14; }
+    if let Err(_) = rastro::debug!(d, b"db", b"other", Fields::new()) { return 15; }
+    let out = d.subscriber().writer();
+    if lines(out.inner.inner().inner()) != 1 || lines(&out.fallback) != 1 { return 16; }
+    let env = EnvFilter::new(b"off,db=debug");
+    let subscriber = Subscriber::new(Buffer::<128>::new()).with_max_level(LevelFilter::ERROR)
+        .with_env_filter(env);
+    let mut d = Dispatch::new(subscriber);
+    match rastro::debug!(d, b"db", b"yes", Fields::new()) { Ok(true) => {}, _ => return 17 }
+    match rastro::info!(d, b"api", b"no", Fields::new()) { Ok(false) => {}, _ => return 18 }
+    if lines(d.subscriber().inner().writer()) != 1 { return 19; }
+    0
+}
+
+#[derive(Drop)]
+struct Reject {}
+impl Writer for Reject {
+    fn write<const N: usize>(&mut self, _bytes: &[u8; N], _len: usize) -> Result<(), Error> {
+        Err(Error::Rejected)
+    }
+}
+
+fn failure() -> u8 {
+    let mut tee = Reject {}.and(Buffer::<16>::new());
+    match tee.write(b"x\n", 2) { Err(Error::Rejected) => {}, _ => return 20 }
+    if tee.b.len() != 2 { return 21; }
+    let meta = match Metadata::new(b"db", b"query", Level::INFO) { Ok(v) => v, _ => return 22 };
+    let mut both = Buffer::<1>::new().and(Reject {});
+    match both.write_for(&meta, b"x\n", 2) { Err(Error::Full) => {}, _ => return 23 }
+    let mut out = Reject {}.with_filter(db).or_else(Buffer::<16>::new());
+    match out.write_for(&meta, b"x\n", 2) { Err(Error::Rejected) => {}, _ => return 24 }
+    match out.write(b"x\n", 2) { Err(Error::Rejected) => {}, _ => return 25 }
+    if out.fallback.len() != 0 { return 26; }
+    let mut raw = Buffer::<8>::new().with_max_level(Level::TRACE).or_else(Buffer::<8>::new());
+    if let Err(_) = raw.write(b"x", 1) { return 27; }
+    if raw.inner.inner().len() != 0 || raw.fallback.len() != 1 { return 28; }
+    0
+}
+
+pub fn run() -> u8 {
+    let n = mapped(); if n != 0 { return n; }
+    let n = lifecycle(); if n != 0 { return n; }
+    let n = routes(); if n != 0 { return n; }
+    let n = nested(); if n != 0 { return n; }
+    failure()
+}
+
+fn split(writer: Buffer<512>) -> rastro::fmt::writer::Tee<Buffer<512>, Buffer<512>> {
+    writer.and(Buffer::<512>::new())
+}
+
+fn mapped() -> u8 {
+    let mut buffer = Buffer::<512>::new();
+    if let Err(_) = buffer.write(b"before\n", 7) { return 29; }
+    let mut d = Dispatch::new(Subscriber::new(buffer).json().map_writer(split));
+    if let Err(_) = rastro::info!(d, b"api", b"msg", Fields::new()) { return 30; }
+    let tee = d.into_inner().into_writer();
+    if lines(&tee.a) != 2 || lines(&tee.b) != 1 || tee.b.bytes()[0] != b'{' { return 31; }
+    if tee.a.len() != tee.b.len() + 7 { return 32; }
+    let mut i = 0usize;
+    while i < tee.b.len() {
+        if tee.a.bytes()[7 + i] != tee.b.bytes()[i] { return 33; }
+        i += 1;
+    }
+    0
+}
+
+fn lifecycle() -> u8 {
+    let route = Buffer::<128>::new().with_filter(db).or_else(Buffer::<128>::new());
+    let mut d = Dispatch::new(Subscriber::new(route).with_span_events(FmtSpan::ACTIVE));
+    let span = Span::request(12);
+    // Creation is silent but entry and exit still carry the original target.
+    if let Err(_) = rastro::debug_span!(d, span, b"db", b"read", Fields::new()) { return 34; }
+    if let Err(_) = d.enter(span) { return 35; }
+    if let Err(_) = d.exit(span) { return 36; }
+    if let Err(_) = d.try_close(span) { return 37; }
+    // Reusing the same ID must pick up the new metadata.
+    if let Err(_) = rastro::warn_span!(d, span, b"api", b"write", Fields::new()) { return 38; }
+    if let Err(_) = d.enter(span) { return 39; }
+    if let Err(_) = d.exit(span) { return 40; }
+    if let Err(_) = d.try_close(span) { return 41; }
+    let out = d.subscriber().writer();
+    if lines(out.inner.inner()) != 2 || lines(&out.fallback) != 2 { return 42; }
+
+    let tee = Buffer::<1>::new().and(Buffer::<256>::new());
+    let mut d = Dispatch::new(Subscriber::new(tee).with_span_events(FmtSpan::NEW));
+    match rastro::debug_span!(d, span, b"db", b"failed", Fields::new()) {
+        Err(Error::Full) => {}, _ => return 43,
+    }
+    if let core::Option::Some(_) = d.metadata(span) { return 44; }
+    if lines(&d.subscriber().writer().b) != 1 { return 45; }
+    0
+}

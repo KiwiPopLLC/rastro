@@ -1,3 +1,4 @@
+mod writers;
 mod multifield;
 mod environment;
 mod defaults;
@@ -45,6 +46,7 @@ fn check(sink: &Memory<3>, id: u64) -> bool {
 }
 
 fn main() -> u8 {
+    let n = writers::run(); if n != 0 { return n; }
     let env_rc = environment::check();
     if env_rc != 0 { return env_rc; }
     if let Ok(_) = rastro::Level::from_str(b"off") { return 201; }

@@ -4,10 +4,16 @@ use crate::{Field, Fields, LevelFilter, Metadata, Span, Text, Value, Visit};
 use crate::subscriber::{Error, Notification, Parent};
 
 pub mod time;
+pub mod writer;
+pub use writer::MakeWriterExt;
 use time::{Timer, FormatTime};
 use core::Option::{None, Some};
 
 pub trait Writer {
+    fn write_for<const N: usize>(&mut self, _meta: &Metadata, bytes: &[u8; N], len: usize) -> Result<(), Error> {
+        self.write(bytes, len)
+    }
+
     fn write<const N: usize>(&mut self, bytes: &[u8; N], len: usize) -> Result<(), Error>;
 }
 
@@ -63,7 +69,9 @@ impl FmtSpan {
 }
 
 #[derive(Copy, Drop)]
-enum Context { Empty, Live(Span, Text, Fields) }
+enum Context { Empty, Live(Span, Metadata, Fields) }
+
+enum Change<W, B> { Replace(B), Map(fn(W) -> B) }
 
 #[derive(Drop)]
 pub struct Subscriber<W> {
@@ -89,6 +97,32 @@ impl<W: Writer> Subscriber<W> {
             spans: FmtSpan::NONE, level: LevelFilter::TRACE }
     }
 
+    pub fn with_writer<B: Writer>(self, writer: B) -> Subscriber<B> where W: Drop {
+        self.replace_writer(Change::Replace(writer))
+    }
+
+    pub fn map_writer<B: Writer>(self, map: fn(W) -> B) -> Subscriber<B> where W: Drop {
+        self.replace_writer(Change::Map(map))
+    }
+
+    fn replace_writer<B: Writer>(self, change: Change<W, B>) -> Subscriber<B> where W: Drop {
+        let writer = match change {
+            Change::Replace(next) => next,
+            Change::Map(f) => f(self.writer),
+        };
+        Subscriber {
+            writer, timer: self.timer, json: self.json, target: self.target, show_level: self.show_level,
+            file: self.file, line_number: self.line_number, flatten: self.flatten, current: self.current,
+            list: self.list, contexts: self.contexts, spans: self.spans, level: self.level,
+        }
+    }
+
+    pub fn with_env_filter(mut self, filter: crate::EnvFilter) -> crate::layer::Layered<crate::EnvFilter, Self> {
+        // As in tracing-subscriber, the last builder filter replaces the previous level.
+        self.level = LevelFilter::TRACE;
+        crate::layer::Layer::with_subscriber(filter, self)
+    }
+
     pub fn with_timer(mut self, timer: Timer) -> Self { self.timer = Some(timer); self }
     pub fn without_time(mut self) -> Self { self.timer = None; self }
     pub fn json(mut self) -> Subscriber<W> { self.json = true; self }
@@ -112,7 +146,7 @@ impl<W: Writer> crate::subscriber::Subscriber for Subscriber<W> {
 
     fn record(&mut self, note: Notification) -> Result<(), Error> {
         // Stage one slot so a failed line write leaves the live span unchanged.
-        let update = if self.json && (self.current || self.list) {
+        let update = if self.spans.0 != 0 || (self.json && (self.current || self.list)) {
             match self.pending(&note) { Ok(v) => v, Err(e) => return Err(e) }
         } else { (8usize, Context::Empty) };
         if self.spans.includes(&note) {
@@ -141,19 +175,20 @@ impl<W: Writer> Subscriber<W> {
                 let mut i = 0usize;
                 while i < 8 {
                     if let Context::Empty = self.contexts[i] {
-                        return Ok((i, Context::Live(*span, meta.name, *fields)));
+                        return Ok((i, Context::Live(*span, *meta, *fields)));
                     }
                     i += 1;
                 }
                 Err(Error::Full)
             }
             Notification::Record(span, fields) => {
+                if !self.json || !(self.current || self.list) { return Ok((8, Context::Empty)); }
                 let i = self.find(span.trace_id, span.span_id);
                 if i == 8 { return Err(Error::InvalidSpan); }
-                if let Context::Live(s, name, old) = self.contexts[i] {
+                if let Context::Live(s, metadata, old) = self.contexts[i] {
                     let mut merged = old;
                     if let Err(e) = merged.merge(fields) { return Err(e); }
-                    return Ok((i, Context::Live(s, name, merged)));
+                    return Ok((i, Context::Live(s, metadata, merged)));
                 }
                 Err(Error::InvalidSpan)
             }
@@ -243,7 +278,20 @@ impl<W: Writer> Subscriber<W> {
         if self.json { line.byte(b'}'); }
         line.byte(b'\n');
         if line.full { return Err(Error::Full); }
-        self.writer.write(line.storage.bytes(), line.storage.len())
+        let meta = match note {
+            Notification::Event(event) => event.metadata,
+            Notification::NewSpan(_, metadata, _) => *metadata,
+            Notification::Record(span, _) | Notification::FollowsFrom(span, _)
+            | Notification::Enter(span) | Notification::Exit(span) | Notification::Close(span) => {
+                let i = self.find(span.trace_id, span.span_id);
+                if i == 8 { return Err(Error::InvalidSpan); }
+                match self.contexts[i] {
+                    Context::Live(_, metadata, _) => metadata,
+                    _ => return Err(Error::InvalidSpan),
+                }
+            }
+        };
+        self.writer.write_for(&meta, line.storage.bytes(), line.storage.len())
     }
 }
 
@@ -383,13 +431,13 @@ impl Line {
     }
 
     fn context(&mut self, ctx: &Context) {
-        if let Context::Live(_, name, fields) = ctx {
+        if let Context::Live(_, meta, fields) = ctx {
             self.byte(b'{');
             self.first = true;
             fields.visit(self);
             if !self.first { self.byte(b','); }
             self.raw(b"\"name\":");
-            self.quoted(name);
+            self.quoted(&meta.name);
             self.byte(b'}');
         }
     }

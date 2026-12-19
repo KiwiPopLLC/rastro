@@ -268,12 +268,52 @@ written by default. `FmtSpan::ACTIVE` also includes entry and exit.
 masks with `.or(...)`.
 
 The formatter builds each line in an 8192-byte scratch buffer and submits
-it once to `fmt::Writer::write`. Implement that trait to supply another
-destination. `Buffer<N>` rejects a line that cannot fit without changing
+it once to `fmt::Writer::write_for` with the notification metadata.
+The default implementation calls `write`. Implement that method to
+supply another destination. `Buffer<N>` rejects a line that cannot fit without changing
 the existing output. Read the first `len()` bytes from `bytes()`. Text
 preserves UTF-8 and escapes controls and malformed bytes as `\u00xx`.
 [Output tests](tests/output.rt) check exact bytes, nested scope restoration,
 filtering, invalid lengths and full writers.
+
+### Routing formatted lines
+
+Import `fmt::writer::MakeWriterExt` to route output after formatting.
+For example, this sends errors and warnings to the first buffer, other
+messages to the second and every message to the third.
+
+```rattle
+use rastro::fmt::{Buffer, MakeWriterExt, Subscriber};
+use rastro::{Dispatch, Level};
+
+let primary = Buffer::<512>::new().with_max_level(Level::WARN);
+let split = primary.or_else(Buffer::<512>::new());
+let sink = Subscriber::new(split.and(Buffer::<1024>::new()));
+let dispatch = Dispatch::new(sink);
+```
+
+Levels run from ERROR through WARN, INFO, DEBUG and TRACE. Both bounds
+are inclusive. `with_min_level(Level::DEBUG)` includes DEBUG and TRACE.
+`with_filter` takes a function pointer of type `fn(&Metadata) -> bool`.
+Span lifecycle lines use the span's original metadata, even when creation
+is silent. These filters select output destinations independently of
+subscriber enablement. A skipped line still counts as an accepted event.
+
+- `a.and(b)` attempts both writes and returns the first error. A successful
+  write remains visible if the other fails. Retrying can duplicate a line.
+- `filtered.or_else(other)` uses the alternative only when the outer
+  filter declines the line. A write error propagates to the caller.
+- Direct `write` calls without metadata skip level-filtered writers and
+  pass through predicate filters. Use `write_for` to supply metadata.
+
+Rastro owns synchronous line writers instead of creating a new Rust
+`io::Write` handle per event. `Subscriber::with_writer` replaces the
+writer and `map_writer` transforms it with a function pointer. Both
+preserve formatting settings. Finish configuration with
+`with_env_filter(EnvFilter::new(b"warn,db=debug"))` to replace the
+subscriber level limit and return a layered subscriber. Use
+`inner().writer()` on that subscriber to inspect the destination.
+See the [routing tests](tests/writers.rt) for nested filters and errors.
 
 Use `Level::from_str(b"debug")` or `LevelFilter::from_str(b"3")` to parse
 case-insensitive names and numeric levels. Filters accept `off` and zero.
