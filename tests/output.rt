@@ -1,3 +1,4 @@
+use core::Option::{Some, None};
 use rastro::fmt::{Buffer, Writer, FmtSpan, Subscriber};
 use rastro::subscriber::{Error, Parent};
 use rastro::{Dispatch, Fields, Value, Text, Span, Registry, LevelFilter};
@@ -82,10 +83,347 @@ fn failed_exit() -> u8 {
     0
 }
 
+fn location() -> u8 {
+    let meta = match rastro::Metadata::new(b"api", b"test", rastro::Level::INFO) {
+        Ok(m) => m, _ => return 144,
+    };
+    let file = match Text::new(b"src/bin/location.rs") { Ok(v) => v, _ => return 145 };
+    let module = match Text::new(b"app") { Ok(v) => v, _ => return 146 };
+    let located = meta.with_file(file).with_line(1).with_module_path(module);
+    match located.module_path() { Some(v) => if !v.is(b"app") { return 147; }, _ => return 148 }
+    let mut d = Dispatch::new(Subscriber::new(Buffer::<256>::new()).json()
+        .with_file(true).with_line_number(true));
+    let mut data = Fields::new();
+    if let Err(_) = data.record(b"n", Value::U64(4)) { return 149; }
+    if let Err(_) = d.event(located, data) { return 150; }
+    if !equal(d.subscriber().writer(),
+        b"{\"kind\":\"event\",\"level\":\"INFO\",\"target\":\"api\",\"name\":\"test\",\"filename\":\"src/bin/location.rs\",\"line_number\":1,\"fields\":{\"n\":4}}\n") { return 151; }
+    let mut plain = Dispatch::new(Subscriber::new(Buffer::<256>::new()).with_line_number(true));
+    if let Err(_) = plain.event(located, Fields::new()) { return 152; }
+    if let Err(_) = plain.event(meta, Fields::new()) { return 153; }
+    if !equal(plain.subscriber().writer(),
+        b"event level=INFO target=\"api\" name=\"test\" line_number=1\nevent level=INFO target=\"api\" name=\"test\"\n") { return 154; }
+    0
+}
+
 pub fn run() -> u8 {
+    let bytes = span_bytes(); if bytes != 0 { return bytes; }
+    let timing = span_timing(); if timing != 0 { return timing; }
+    let f = floats(); if f != 0 { return f; }
+    let empty = declared(); if empty != 0 { return empty; }
+    let loc = location();
+    if loc != 0 { return loc; }
+    let code = timers();
+    if code != 0 { return code; }
+    let rc = wide();
+    if rc != 0 { return rc; }
+    let scope = contexts();
+    if scope != 0 { return scope; }
     let line = json();
     if line != 0 { return line; }
     let stack = guards();
     if stack != 0 { return stack; }
     failed_exit()
+}
+
+fn contexts() -> u8 {
+    let sink = Subscriber::new(Buffer::<512>::new()).json().with_target(false)
+        .with_level(false).flatten_event(true).with_current_span(true).with_span_list(true);
+    let mut d = Dispatch::new(sink);
+    let root = Span::request(5);
+    let child = match root.child(2) { Ok(s) => s, _ => return 190 };
+    let mut request = Fields::new();
+    if let Err(_) = request.record(b"id", Value::U64(12)) { return 191; }
+    if let Err(_) = rastro::info_span!(d, root, b"api", b"req", request) { return 192; }
+    let mut query = Fields::new();
+    let cities = match Text::new(b"cities") { Ok(t) => t, _ => return 193 };
+    if let Err(_) = query.record(b"table", Value::Text(cities)) { return 194; }
+    if let Err(_) = query.record(b"rows", Value::U64(0)) { return 195; }
+    if let Err(_) = rastro::info_span!(d, child, b"api", b"db", query) { return 196; }
+    let mut updated = Fields::new();
+    if let Err(_) = updated.record(b"rows", Value::U64(3)) { return 197; }
+    if let Err(_) = d.record(child, updated) { return 198; }
+    let mut excess = Fields::new();
+    if let Err(_) = excess.record(b"rows", Value::U64(100)) { return 199; }
+    if let Err(_) = excess.record(b"a", Value::Bool(true)) { return 200; }
+    if let Err(_) = excess.record(b"b", Value::Bool(true)) { return 201; }
+    if let Err(_) = excess.record(b"c", Value::Bool(true)) { return 202; }
+    if let Err(_) = excess.record(b"d", Value::Bool(true)) { return 203; }
+    if let Err(_) = excess.record(b"e", Value::Bool(true)) { return 204; }
+    match d.record(child, excess) { Err(Error::Full) => {}, _ => return 205 }
+    {
+        let mut guard = match child.entered(&mut d) { Ok(g) => g, _ => return 206 };
+        let mut event = Fields::new();
+        if let Err(_) = event.record(b"ok", Value::Bool(true)) { return 207; }
+        if let Err(_) = rastro::info!(guard, b"api", b"done", event) { return 208; }
+    }
+    let expected = b"{\"kind\":\"event\",\"name\":\"done\",\"trace_id\":5,\"span_id\":2,\"parent_id\":1,\"ok\":true,\"span\":{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"},\"spans\":[{\"id\":12,\"name\":\"req\"},{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"}]}\n";
+    if !equal(d.subscriber().writer(), expected) { return 209; }
+    d.subscriber_mut().writer_mut().clear();
+    {
+        let mut guard = match child.entered(&mut d) { Ok(g) => g, _ => return 211 };
+        if let Err(_) = rastro::info!(guard, parent: Parent::Span(root), b"api", b"other", Fields::new()) {
+            return 212;
+        }
+    }
+    let other = b"{\"kind\":\"event\",\"name\":\"other\",\"trace_id\":5,\"span_id\":1,\"parent_id\":0,\"span\":{\"id\":12,\"name\":\"req\"},\"spans\":[{\"id\":12,\"name\":\"req\"},{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"}]}\n";
+    if !equal(d.subscriber().writer(), other) { return 213; }
+    d.subscriber_mut().writer_mut().clear();
+    {
+        let mut guard = match child.entered(&mut d) { Ok(g) => g, _ => return 214 };
+        if let Err(_) = rastro::info!(guard, parent: Parent::Root, b"api", b"root", Fields::new()) {
+            return 215;
+        }
+    }
+    let separate = b"{\"kind\":\"event\",\"name\":\"root\",\"span\":{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"},\"spans\":[{\"id\":12,\"name\":\"req\"},{\"table\":\"cities\",\"rows\":3,\"name\":\"db\"}]}\n";
+    if !equal(d.subscriber().writer(), separate) { return 216; }
+    if let Err(_) = d.try_close(child) { return 210; }
+    if let Err(_) = d.try_close(root) { return 211; }
+    d.subscriber_mut().writer_mut().clear();
+    if let Err(_) = rastro::info!(d, b"api", b"root", Fields::new()) { return 212; }
+    if !equal(d.subscriber().writer(), b"{\"kind\":\"event\",\"name\":\"root\"}\n") { return 213; }
+    0
+}
+
+#[derive(Drop)]
+struct Types { seen: usize }
+
+impl rastro::Visit for Types {
+    fn record(&mut self, _field: &rastro::Field) { self.seen = 100; }
+    fn record_i128(&mut self, _field: &rastro::Field, v: i128) {
+        if v == -170141183460469231731687303715884105727i128 - 1 { self.seen += 1; }
+    }
+    fn record_u128(&mut self, _field: &rastro::Field, v: u128) {
+        if v == 340282366920938463463374607431768211455u128 { self.seen += 2; }
+    }
+    fn record_bytes(&mut self, _field: &rastro::Field, v: &Text) {
+        if v.is(&[0u8, 1, 255]) { self.seen += 4; }
+    }
+}
+
+fn wide() -> u8 {
+    let mut fields = Fields::new();
+    let max = 340282366920938463463374607431768211455u128;
+    let min = -170141183460469231731687303715884105727i128 - 1;
+    let raw = match Text::new(&[0u8, 1, 255]) { Ok(v) => v, _ => return 217 };
+    if let Err(_) = fields.record(b"wide", Value::U128(max)) { return 218; }
+    if let Err(_) = fields.record(b"low", Value::I128(min)) { return 219; }
+    if let Err(_) = fields.record(b"raw", Value::Bytes(raw)) { return 220; }
+    let mut types = Types { seen: 0 };
+    fields.visit(&mut types);
+    if types.seen != 7 { return 221; }
+    let mut d = Dispatch::new(Subscriber::new(Buffer::<256>::new()).json());
+    if let Err(_) = rastro::info!(d, b"api", b"wide", fields) { return 222; }
+    if !equal(d.subscriber().writer(),
+        b"{\"kind\":\"event\",\"level\":\"INFO\",\"target\":\"api\",\"name\":\"wide\",\"fields\":{\"wide\":\"340282366920938463463374607431768211455\",\"low\":\"-170141183460469231731687303715884105728\",\"raw\":\"[00 01 ff]\"}}\n") {
+        return 223;
+    }
+    0
+}
+
+use rastro::fmt::time::{Timer, FormatTime, time, uptime};
+
+fn epoch() -> u64 { 0 }
+fn leap_day() -> u64 { 951782400123456789 }
+fn century() -> u64 { 4107542400000000000 }
+fn last() -> u64 { 18446744073709551615 }
+fn fixed() -> Result<Text, Error> { Text::new(b"test-01") }
+fn failure() -> Result<Text, Error> { Err(Error::Rejected) }
+
+fn check_time<const N: usize>(t: Timer, expected: &[u8; N]) -> bool {
+    match t.format_time() { Ok(v) => v.is(expected), _ => false }
+}
+
+fn timers() -> u8 {
+    if !check_time(time(epoch), b"1970-01-01T00:00:00.000000Z") { return 131; }
+    if !check_time(time(leap_day), b"2000-02-29T00:00:00.123456Z") { return 132; }
+    if !check_time(time(century), b"2100-03-01T00:00:00.000000Z") { return 133; }
+    if !check_time(time(last), b"2554-07-21T23:34:33.709551Z") { return 134; }
+    if !check_time(uptime(leap_day), b"   0.000000000s") { return 135; }
+    if !check_time(Timer::Uptime(leap_day, 951782398000000000), b"   2.123456789s") { return 136; }
+    let mut timed = Dispatch::new(Subscriber::new(Buffer::<192>::new()).json()
+        .with_timer(Timer::Custom(fixed)).with_target(false));
+    if let Err(_) = rastro::info!(timed, b"api", b"response", Fields::new()) { return 137; }
+    if !equal(timed.subscriber().writer(),
+        b"{\"timestamp\":\"test-01\",\"kind\":\"event\",\"level\":\"INFO\",\"name\":\"response\",\"fields\":{}}\n") {
+        return 138;
+    }
+    let mut bad = Dispatch::new(Subscriber::new(Buffer::<128>::new()).with_timer(Timer::Custom(failure))
+        .with_max_level(LevelFilter::INFO));
+    match rastro::debug!(bad, b"api", b"skip", Fields::new()) { Ok(false) => {}, _ => return 139 }
+    match rastro::info!(bad, b"api", b"test", Fields::new()) { Err(Error::Rejected) => {}, _ => return 140 }
+    if bad.subscriber().writer().len() != 0 { return 141; }
+    let mut plain = Dispatch::new(Subscriber::new(Buffer::<128>::new()).json()
+        .with_timer(Timer::Custom(failure)).without_time().with_target(false));
+    if let Err(_) = rastro::info!(plain, b"api", b"response", Fields::new()) { return 142; }
+    if !equal(plain.subscriber().writer(),
+        b"{\"kind\":\"event\",\"level\":\"INFO\",\"name\":\"response\",\"fields\":{}}\n") { return 143; }
+    0
+}
+
+fn declared() -> u8 {
+    let sink = Subscriber::new(Buffer::<512>::new()).json().with_target(false)
+        .with_level(false).with_current_span(true);
+    let mut d = Dispatch::new(sink);
+    let root = Span::request(3);
+    let mut request = Fields::new();
+    if let Err(_) = request.declare(b"code") { return 155; }
+    if !request.has_field(b"code") || request.has_field(b"missing") { return 156; }
+    if let Err(_) = rastro::info_span!(d, root, b"api", b"request", request) { return 157; }
+    let mut data = Fields::new();
+    if let Err(_) = data.record(b"pending", Value::Empty) { return 158; }
+    if let Err(_) = data.record(b"ready", Value::Bool(false)) { return 159; }
+    {
+        let mut guard = match root.entered(&mut d) { Ok(g) => g, _ => return 160 };
+        if let Err(_) = rastro::info!(guard, b"api", b"one", data) { return 161; }
+    }
+    let mut updated = Fields::new();
+    if let Err(_) = updated.record(b"code", Value::U64(201)) { return 162; }
+    if let Err(_) = d.record(root, updated) { return 163; }
+    if let Err(_) = d.record(root, request) { return 164; }
+    if let Err(_) = data.record(b"ready", Value::Bool(true)) { return 165; }
+    {
+        let mut guard = match root.entered(&mut d) { Ok(g) => g, _ => return 166 };
+        if let Err(_) = rastro::info!(guard, b"api", b"two", data) { return 167; }
+    }
+    let lines = b"{\"kind\":\"event\",\"name\":\"one\",\"trace_id\":3,\"span_id\":1,\"parent_id\":0,\"fields\":{\"ready\":false},\"span\":{\"name\":\"request\"}}\n{\"kind\":\"event\",\"name\":\"two\",\"trace_id\":3,\"span_id\":1,\"parent_id\":0,\"fields\":{\"ready\":true},\"span\":{\"code\":201,\"name\":\"request\"}}\n";
+    if !equal(d.subscriber().writer(), lines) { return 168; }
+    match d.try_close(root) { Ok(_) => 0, _ => 169 }
+}
+
+#[derive(Drop)]
+struct Floats { count: usize, other: bool, first: u64 }
+impl rastro::Visit for Floats {
+    fn record(&mut self, field: &rastro::Field) { self.other = true; }
+    fn record_f64(&mut self, field: &rastro::Field, value: f64) {
+        if self.count == 0 { self.first = value.to_bits(); }
+        self.count += 1;
+    }
+}
+
+fn floats() -> u8 {
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"a", Value::from_f32(0.1f32)) { return 1; }
+    if let Err(_) = fields.record(b"b", Value::F64(f64::from_bits(9223372036854775808))) { return 2; }
+    if let Err(_) = fields.record(b"c", Value::F64(f64::from_bits(9221120237041090560))) { return 3; }
+    if let Err(_) = fields.record(b"d", Value::F64(f64::from_bits(9218868437227405312))) { return 4; }
+    if let Err(_) = fields.record(b"e", Value::F64(0.00001f64)) { return 5; }
+    if let Err(_) = fields.record(b"f", Value::F64(f64::from_bits(1))) { return 6; }
+    let mut visit = Floats { count: 0, first: 0, other: false };
+    fields.visit(&mut visit);
+    if visit.count != 6 || visit.other || visit.first != 4591870180174331904 { return 7; }
+    let mut d = Dispatch::new(Subscriber::new(Buffer::<256>::new()).json());
+    if let Err(_) = rastro::info!(d, b"api", b"sensor", fields) { return 8; }
+    if !equal(d.subscriber().writer(),
+        b"{\"kind\":\"event\",\"level\":\"INFO\",\"target\":\"api\",\"name\":\"sensor\",\"fields\":{\"a\":0.10000000149011612,\"b\":-0.0,\"c\":null,\"d\":null,\"e\":0.00001,\"f\":5e-324}}\n") { return 9; }
+    let mut plain = Dispatch::new(Subscriber::new(Buffer::<256>::new()));
+    if let Err(_) = rastro::info!(plain, b"api", b"sensor", fields) { return 10; }
+    if !equal(plain.subscriber().writer(),
+        b"event level=INFO target=\"api\" name=\"sensor\" \"a\"=0.10000000149011612 \"b\"=-0.0 \"c\"=NaN \"d\"=inf \"e\"=1e-5 \"f\"=5e-324\n") { return 11; }
+    0
+}
+
+#[thread_local]
+static NOW: core::ThreadLocal<u64>;
+
+fn set_time(n: u64) {
+    // Only the current test thread accesses its own clock.
+    unsafe { *NOW.get_or_init(0) = n; }
+}
+
+fn monotonic() -> u64 {
+    unsafe { *NOW.get_or_init(0) }
+}
+
+#[derive(Drop)]
+struct RejectFirst { rejected: bool, out: Buffer<256> }
+impl Writer for RejectFirst {
+    fn write<const N: usize>(&mut self, buf: &[u8; N], len: usize) -> Result<(), Error> {
+        if !self.rejected { self.rejected = true; return Err(Error::Rejected); }
+        self.out.write(buf, len)
+    }
+}
+
+fn span_timing() -> u8 {
+    let span = Span::request(9);
+    let sub = rastro::fmt().with_ansi(false).with_timer(Timer::Custom(fixed))
+        .with_span_clock(monotonic).with_span_events(FmtSpan::CLOSE);
+    let mut d = Dispatch::new(sub.with_writer(Buffer::<512>::new()));
+    set_time(0);
+    if let Err(_) = rastro::info_span!(d, span, b"api", b"req", Fields::new()) { return 220; }
+    set_time(5);
+    if let Err(_) = d.enter(span) { return 221; }
+    set_time(10);
+    if let Err(_) = d.enter(span) { return 222; }
+    set_time(20);
+    if let Err(_) = d.exit(span) { return 223; }
+    set_time(1005);
+    if let Err(_) = d.exit(span) { return 224; }
+    set_time(1010);
+    if let Err(_) = d.enter(span) { return 225; }
+    set_time(1244);
+    if let Err(_) = d.exit(span) { return 226; }
+    set_time(1246);
+    if let Err(_) = d.try_close(span) { return 227; }
+    if !equal(d.subscriber().writer(),
+        b"test-01  INFO req: api: close time.busy=1.23\xc2\xb5s time.idle=12.0ns\n") { return 228; }
+
+    // Reusing the same slot must discard the old counts. A backwards
+    // sample drops only the timing fields, leaving the close event.
+    let sub = d.into_inner().json().with_current_span(false).with_span_list(false);
+    let mut j = Dispatch::new(sub.with_writer(Buffer::<512>::new()));
+    if let Err(_) = rastro::info_span!(j, span, b"api", b"req", Fields::new()) { return 229; }
+    set_time(1247);
+    if let Err(_) = j.try_close(span) { return 230; }
+    if let Err(_) = rastro::info_span!(j, span, b"api", b"req", Fields::new()) { return 231; }
+    set_time(1);
+    if let Err(_) = j.try_close(span) { return 232; }
+    if !equal(j.subscriber().writer(),
+        b"{\"timestamp\":\"test-01\",\"level\":\"INFO\",\"fields\":{\"message\":\"close\",\"time.busy\":\"0.00ns\",\"time.idle\":\"1.00ns\"},\"target\":\"api\"}\n{\"timestamp\":\"test-01\",\"level\":\"INFO\",\"fields\":{\"message\":\"close\"},\"target\":\"api\"}\n") { return 233; }
+
+    // A rejected enter leaves the entire interval idle.
+    let writer = RejectFirst { rejected: false, out: Buffer::new() };
+    let mut retry = Dispatch::new(rastro::fmt().with_timer(Timer::Custom(fixed))
+        .with_span_clock(monotonic).with_ansi(false).with_writer(writer)
+        .with_span_events(FmtSpan::ENTER.or(FmtSpan::CLOSE)));
+    if let Err(_) = rastro::info_span!(retry, span, b"api", b"req", Fields::new()) { return 234; }
+    set_time(8);
+    match retry.enter(span) { Err(Error::Rejected) => {}, _ => return 235 }
+    set_time(101);
+    if let Err(_) = retry.try_close(span) { return 236; }
+    if !equal(&retry.subscriber().writer().out,
+        b"test-01  INFO req: api: close time.busy=0.00ns time.idle=100ns\n") { return 237; }
+    0
+}
+
+// Event bytes use the debug fallback. JSON span storage has its own
+// ordered map and a byte visitor, including for late field updates.
+fn span_bytes() -> u8 {
+    let sink = rastro::fmt().without_time().json().with_target(false)
+        .with_writer(Buffer::<512>::new());
+    let mut d = Dispatch::new(sink);
+    let span = Span::request(1);
+    let raw = match Text::new(&[0u8, 1, 255]) { Ok(v) => v, _ => return 1 };
+    let empty = match Text::new(b"") { Ok(v) => v, _ => return 2 };
+    let mut f = Fields::new();
+    if let Err(_) = f.record(b"z", Value::I128(-9)) { return 3; }
+    if let Err(_) = f.record(b"raw", Value::Bytes(raw)) { return 4; }
+    let mut fields = f;
+    if let Err(_) = fields.declare(b"r") { return 5; }
+    if let Err(_) = fields.record(b"b", Value::Bool(false)) { return 6; }
+    if let Err(_) = fields.declare(b"unused") { return 7; }
+    if let Err(_) = fields.record(b"a", Value::U128(42)) { return 8; }
+    if let Err(_) = rastro::info_span!(d, span, b"app", b"read", fields) { return 9; }
+    if let Err(_) = d.enter(span) { return 10; }
+    let mut update = Fields::new();
+    if let Err(_) = update.record(b"r", Value::Bytes(empty)) { return 11; }
+    if let Err(_) = d.record(span, update) { return 12; }
+    if let Err(_) = rastro::info!(d, b"app", b"evt", f) { return 13; }
+    if let Err(_) = d.exit(span) { return 14; }
+    if let Err(_) = d.try_close(span) { return 15; }
+    if !equal(d.subscriber().writer(),
+        b"{\"level\":\"INFO\",\"fields\":{\"z\":\"-9\",\"raw\":\"[00 01 ff]\"},\"span\":{\"a\":\"42\",\"b\":false,\"r\":[],\"raw\":[0,1,255],\"z\":\"-9\",\"name\":\"read\"},\"spans\":[{\"a\":\"42\",\"b\":false,\"r\":[],\"raw\":[0,1,255],\"z\":\"-9\",\"name\":\"read\"}]}\n") {
+        return 16;
+    }
+    0
 }

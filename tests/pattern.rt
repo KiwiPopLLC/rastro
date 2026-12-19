@@ -1,0 +1,61 @@
+//! Exercise dynamic matching through real span entry and record callbacks.
+use rastro::{Dispatch, EnvFilter, Fields, Registry, Span, Text, Value};
+use rastro::filter::{Directive, ParseError, ParseErrorKind};
+use rastro::layer::SubscriberExt;
+
+fn check<const N: usize>(filter: &EnvFilter, input: &[u8; N], expected: bool) -> bool {
+    let mut d = Dispatch::new(Registry::<8>::new().with(filter.clone()));
+    let mut fields = Fields::new();
+    if let Err(_) = fields.declare(b"x") { return false; }
+    let id = Span::request(42);
+    match rastro::info_span!(d, id, b"api", b"work", fields) { Ok(true) => {}, _ => return false }
+    if let Err(_) = d.enter(id) { return false; }
+    let x = match Text::new(input) { Ok(t) => t, _ => return false };
+    let mut update = Fields::new();
+    if let Err(_) = update.record(b"x", Value::Text(x)) { return false; }
+    if let Err(_) = d.record(id, update) { return false; }
+    match rastro::debug!(d, b"db", b"before", Fields::new()) { Ok(false) => {}, _ => return false }
+    if let Err(_) = d.exit(id) { return false; }
+    if let Err(_) = d.enter(id) { return false; }
+    match rastro::debug!(d, b"db", b"after", Fields::new()) {
+        Ok(v) => if v != expected { return false; }, _ => return false,
+    }
+    if let Err(_) = d.exit(id) { return false; }
+    if let Err(_) = d.try_close(id) { return false; }
+    true
+}
+
+pub fn run() -> u8 {
+    let mut f = match EnvFilter::try_new(b"[work{x=^(api|db)-[0-9]+$}]=debug") {
+        Ok(v) => v, _ => return 1,
+    };
+    if !check(&f, b"db-42", true) || !check(&f, b"xapi-0", false) { return 2; }
+    if !check(&f, b"api-", false) || !check(&f, b"api-0x", false) { return 3; }
+    match f.reload(b"info,[work{x=*}]=debug") {
+        Err(ParseError { offset: 13, kind: ParseErrorKind::Regex }) => {}, _ => return 4,
+    }
+    if !check(&f, b"api-1", true) { return 5; }
+    if let Err(_) = f.reload(b"[work{x=abc|abcc}]=debug") { return 6; }
+    if !check(&f, b"xabc", true) || !check(&f, b"abcc", false) { return 7; }
+    if let Err(_) = f.reload(b"[work{x=^.$}]=debug") { return 8; }
+    if !check(&f, &[240u8, 159, 141, 147], true) || !check(&f, b"\n", false) { return 9; }
+    if let Err(_) = f.reload(b"[work{x=^(a?)*$}]=debug") { return 10; }
+    if !check(&f, &[97u8; 48], true) || !check(&f, b"b", false) { return 11; }
+    if let Err(_) = f.reload(b"[work{x=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}]=debug") { return 12; }
+    if !check(&f, &[97u8; 48], true) { return 13; }
+    if let Ok(_) = f.reload(b"[work{x=[z-a]}]=debug") { return 14; }
+    if let Ok(_) = f.reload(b"[work{x=(abc}]=debug") { return 15; }
+    if let Err(_) = f.reload(b"[work{x=a+?}]=debug") { return 16; }
+    if !check(&f, b"aa", false) || !check(&f, b"a", true) { return 17; }
+    let b = EnvFilter::builder().with_regex(false);
+    let mut raw = match b.parse(b"[work{x=\"a.*\"}]=debug") { Ok(v) => v, _ => return 18 };
+    if !check(&raw, b"a.*", true) || !check(&raw, b"abc", false) { return 19; }
+    if let Err(_) = raw.reload(b"[work{x=\"a\\nb\"}]=debug") { return 20; }
+    if !check(&raw, b"a\nb", true) { return 21; }
+    let dir = match Directive::from_str(b"[work{x=\"abc\"}]=debug") { Ok(v) => v, _ => return 22 };
+    let added = match b.parse_lossy(b"off").add_directive(dir) { Ok(v) => v, _ => return 23 };
+    if !check(&added, b"abc", true) { return 24; }
+    let lossy = EnvFilter::new(b"[work{x=*}]=trace,[work{x=ok}]=debug");
+    if !check(&lossy, b"ok", true) { return 25; }
+    0
+}

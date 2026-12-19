@@ -1,0 +1,4 @@
+core ../rokio/bootstrap/core/lib.rt
+os ../rokio/bootstrap/os/lib.rt core
+rastro src/lib.rt core os
+app tests/standard.rt core rastro

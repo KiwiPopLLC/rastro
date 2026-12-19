@@ -1,0 +1,148 @@
+use rastro::{Dispatch, Fields, Metadata, Registry, Notification, Level, LevelFilter, Span, Text};
+use rastro::subscriber::{Parent, Error};
+use core::Option::{Some, None};
+
+fn source(meta: &Metadata, line: u32) -> bool {
+    match meta.file() { Some(f) => if !f.is(b"tests/callsites.rt") { return false; }, None => return false }
+    match meta.module_path() { Some(m) => if !m.is(b"app::callsites") { return false; }, None => return false }
+    match meta.line() { Some(n) => n == line, None => false }
+}
+
+fn count(n: &mut usize) -> Fields { *n += 1; Fields::new() }
+
+macro_rules! nested {
+    () => { rastro::info!(Fields::new()) };
+}
+
+fn emit() -> u8 {
+    if !rastro::enabled!(Level::INFO) || rastro::event_enabled!(Level::DEBUG) { return 211; }
+    if !rastro::span_enabled!(target: b"app", Level::WARN) { return 212; }
+    if rastro::enabled!(target: b"", Level::ERROR) { return 213; }
+    let mut calls = 0usize;
+    match rastro::debug!(count(&mut calls)) { Ok(false) => {}, _ => return 214 }
+    match nested!() { Ok(true) => {}, _ => return 215 }
+    if let Err(_) = rastro::warn!(name: b"custom", count(&mut calls)) { return 216; }
+    if let Err(_) = rastro::error!(target: b"db", parent: Parent::Root, Fields::new()) { return 217; }
+    let span = Span::request(7);
+    if let Err(_) = rastro::info_span!(span, b"request", Fields::new()) { return 218; }
+    if let Err(_) = rastro::dispatcher::try_close(span) { return 219; }
+    match rastro::info!(name: b"", count(&mut calls)) { Err(Error::EmptyName) => {}, _ => return 220 }
+    if calls != 1 { return 221; }
+    0
+}
+
+pub fn run() -> u8 {
+    let checked = rastro::subscriber::with_default(SpansOnly {}, filtered); if checked != 0 { return checked; }
+    let result = named(); if result != 0 { return result; }
+    let mut d = Dispatch::new(Registry::<8>::new()).with_max_level(LevelFilter::INFO);
+    let rc = rastro::dispatcher::with_default(&mut d, emit);
+    if rc != 0 { return rc; }
+    let entries = d.subscriber();
+    match entries.get(0) {
+        Ok(Notification::Event(e)) => {
+            if !source(e.metadata(), 23) || !e.metadata.target().is(b"app::callsites") { return 222; }
+            if !e.metadata.name().is(b"event tests/callsites.rt:23") { return 223; }
+        }
+        _ => return 224,
+    }
+    match entries.get(1) {
+        Ok(Notification::Event(e)) => if !source(e.metadata(), 24) || !e.metadata.name().is(b"custom") { return 225; },
+        _ => return 226,
+    }
+    match entries.get(2) {
+        Ok(Notification::Event(e)) => if !source(e.metadata(), 25) || !e.metadata.target().is(b"db") || e.is_contextual() { return 227; },
+        _ => return 228,
+    }
+    match entries.get(3) {
+        Ok(Notification::NewSpan(_, m, _)) => if !source(m, 27) || !m.target().is(b"app::callsites") { return 229; },
+        _ => return 230,
+    }
+    if rastro::enabled!(Level::INFO) { return 231; }
+    0
+}
+
+fn add(n: &mut u32) -> u32 { *n += 1; *n }
+
+fn emit_fields() -> u8 {
+    let mut n = 0u32;
+    match rastro::debug!(n = add(&mut n)) { Ok(false) => {}, _ => return 232 }
+    match rastro::debug!(a = ?add(&mut n), b = %add(&mut n)) { Ok(false) => {}, _ => return 232 }
+    match rastro::info!(user = "kiwi", count = add(&mut n), ok = true, time = -9i64) {
+        Ok(true) => {}, _ => return 233,
+    }
+    if n != 1 { return 234; }
+    let id = Span::request(3);
+    match rastro::info_span!(id, b"work", ts = 10u128, ms = 4.5f32, data = b"abc") {
+        Ok(true) => {}, _ => return 235,
+    }
+    match rastro::event!(name: b"sent", target: b"net", Level::WARN, n = 7u16) {
+        Ok(true) => {}, _ => return 236,
+    }
+    if let Err(_) = rastro::dispatcher::try_close(id) { return 237; }
+    if let Err(_) = rastro::warn!(target: "tasks", "finished") { return 170; }
+    match rastro::warn!(target: b"app", data = &[1u8; 49], n = add(&mut n)) {
+        Err(Error::TextTooLong) => {}, _ => return 238,
+    }
+    if n != 1 { return 239; }
+    match rastro::fields!(a = true, b = true, c = true, d = true, e = true, f = true, g = true) {
+        Err(Error::Full) => 0, _ => 240,
+    }
+}
+
+fn named() -> u8 {
+    use rastro::Value;
+    let mut d = Dispatch::new(Registry::<8>::new()).with_max_level(LevelFilter::INFO);
+    let rc = rastro::dispatcher::with_default(&mut d, emit_fields);
+    if rc != 0 { return rc; }
+    let entries = d.subscriber();
+    let e = match entries.get(0) { Ok(Notification::Event(e)) => e, _ => return 241 };
+    match e.fields.get(b"user") { Ok(Value::Text(t)) => if !t.is(b"kiwi") { return 242; }, _ => return 243 }
+    match e.fields.get(b"count") { Ok(Value::U64(1)) => {}, _ => return 244 }
+    match e.fields.get(b"ok") { Ok(Value::Bool(true)) => {}, _ => return 245 }
+    match e.fields.get(b"time") { Ok(Value::Signed(-9)) => {}, _ => return 246 }
+    let fields = match entries.get(1) { Ok(Notification::NewSpan(_, _, f)) => f, _ => return 247 };
+    match fields.get(b"ts") { Ok(Value::U128(10)) => {}, _ => return 248 }
+    match fields.get(b"data") { Ok(Value::Bytes(v)) => if !v.is(b"abc") { return 249; }, _ => return 250 }
+    match fields.get(b"ms") { Ok(Value::F64(v)) => if *v != 4.5 { return 251; }, _ => return 252 }
+    match entries.get(4) {
+        Ok(Notification::Event(e)) => match e.fields.get(b"message") {
+            Ok(Value::Text(t)) => if !e.metadata.target().is(b"tasks") || !t.is(b"finished") { return 171; },
+            _ => return 172,
+        },
+        _ => return 173,
+    }
+    let sent = match entries.get(2) { Ok(Notification::Event(e)) => e, _ => return 253 };
+    if !sent.metadata.target().is(b"net") || !sent.metadata.name().is(b"sent") { return 254; }
+    0
+}
+
+#[derive(Drop)]
+struct SpansOnly {}
+
+impl rastro::subscriber::Subscriber for SpansOnly {
+    fn enabled_in(&self, m: &Metadata, span: bool, scope: &rastro::subscriber::Scope) -> bool {
+        if let None = m.line() { return false; }
+        if let None = m.file() { return false; }
+        span && m.target().is(b"app::callsites")
+    }
+    fn record(&mut self, n: Notification) -> Result<(), Error> { Ok(()) }
+}
+
+fn filtered() -> u8 {
+    if rastro::event_enabled!(Level::INFO) { return 140; }
+    if !rastro::span_enabled!(Level::INFO) || !rastro::enabled!(Level::INFO) { return 141; }
+    if rastro::span_enabled!(target: "other", Level::INFO) { return 142; }
+    let mut n = 0u32;
+    match rastro::info!(n = add(&mut n)) { Ok(false) => {}, _ => return 143 }
+    if n != 0 { return 144; }
+    let long = "a/path/with/an/identifier/that/exceeds/the/48/byte/text/capacity";
+    let site = Metadata::at_callsite(Level::INFO, long, 17, long, "event", Some(Text::new(b"x")), None);
+    let m = match site { Ok(v) => v, _ => return 145 };
+    if let Some(_) = m.file() { return 146; }
+    if let Some(_) = m.module_path() { return 147; }
+    if !m.name().is(b"event") { return 148; }
+    match m.line() { Some(17) => {}, _ => return 149 }
+    match Metadata::at_callsite(Level::INFO, long, 17, long, "event", None, None) {
+        Err(Error::TextTooLong) => 0, _ => 150,
+    }
+}

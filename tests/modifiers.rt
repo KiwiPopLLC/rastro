@@ -1,0 +1,200 @@
+use rastro::{Value, Field, Text, Visit, Fields};
+use rastro::field::{debug, display};
+use rastro::subscriber::Error;
+
+fn same<const N: usize, const M: usize>(fields: &Fields, key: &[u8; N], expected: &[u8; M]) -> bool {
+    match fields.get(key) { Ok(Value::Debug(t)) => t.is(expected), _ => false }
+}
+
+fn messages() -> u8 {
+    let mut n = 0u32;
+    let fields = match rastro::fields!(id = 10u32, "{{{} {:?}}}", tick(&mut n), "x\n",) {
+        Ok(v) => v, _ => return 30,
+    };
+    if n != 1 || !same(&fields, b"message", b"{1 \"x\\n\"}") { return 31; }
+    match fields.iter().next() {
+        core::Option::Some(f) => if !f.name.is(b"message") { return 32; },
+        _ => return 33,
+    }
+    match rastro::fields!("{} {}", 1u32) { Err(Error::Missing) => {}, _ => return 34 }
+    match rastro::fields!("{:x}", 1u32, tick(&mut n)) { Err(Error::Rejected) => {}, _ => return 35 }
+    match rastro::fields!("{} }", 1u32) { Err(Error::Rejected) => {}, _ => return 36 }
+    match rastro::fields!("{}", 1u32, 2u32) { Err(Error::Rejected) => {}, _ => return 37 }
+    let digits = "12345678901234567890123456789012345678901234567";
+    match rastro::fields!("a{}", digits) { Ok(_) => {}, _ => return 38 }
+    match rastro::fields!("aa{}{}", digits, tick(&mut n)) { Err(Error::TextTooLong) => {}, _ => return 39 }
+    if n != 1 { return 40; }
+    let mut d = rastro::Dispatch::new(rastro::Registry::<8>::new());
+    let code = rastro::dispatcher::with_default(&mut d, events);
+    if code != 0 { return code; }
+    let log = d.subscriber();
+    match log.get(0) {
+        Ok(rastro::Notification::Event(e)) => if !same(&e.fields, b"message", b"1 2") { return 41; },
+        _ => return 42,
+    }
+    match log.get(1) {
+        Ok(rastro::Notification::Event(e)) => if !e.metadata.target.is(b"api") || !e.metadata.name.is(b"ok") { return 43; },
+        _ => return 44,
+    }
+    match log.get(2) {
+        Ok(rastro::Notification::Event(e)) => match e.fields.get(b"message") {
+            Ok(Value::Text(t)) => if !t.is(b"{}") { return 45; }, _ => return 46,
+        },
+        _ => return 47,
+    }
+    0
+}
+
+fn events() -> u8 {
+    let mut n = 0u32;
+    if let Err(_) = rastro::info!("{} {}", tick(&mut n), tick(&mut n)) { return 48; }
+    if let Err(_) = rastro::info!("api", "ok", Fields::new()) { return 49; }
+    if let Err(_) = rastro::info!("{{}}") { return 50; }
+    if let Err(_) = rastro::warn!(parent: rastro::subscriber::Parent::Root, "{} {}", "test", 1u32) { return 51; }
+    if let Err(_) = rastro::event!(rastro::Level::INFO, "{}", n) { return 52; }
+    0
+}
+
+pub fn run() -> u8 {
+    let rc = indexed(); if rc != 0 { return rc; }
+    let result = messages(); if result != 0 { return result; }
+    if !matches(b"[work{x=^kiwi$}]=debug", false, true, true) { return 23; }
+    if !matches(b"[work{x=^kiwi$}]=debug", true, true, false) { return 24; }
+    if !matches(b"[work{x=\"kiwi\"}]=debug", true, false, true) { return 25; }
+    if !matches(b"[work{x=kiwi}]=debug", false, false, true) { return 26; }
+    let name = "test";
+    let count = 23u64;
+    let f = match rastro::fields!(?name, %count, user = %name, value = ?count, flag = true,) {
+        Ok(f) => f, _ => return 1,
+    };
+    if !same(&f, b"name", b"\"test\"") || !same(&f, b"count", b"23") { return 2; }
+    if !same(&f, b"user", b"test") || !same(&f, b"value", b"23") { return 3; }
+    let mut visitor = Counts { typed: 0, formatted: 0 };
+    f.visit(&mut visitor);
+    if visitor.formatted != 4 || visitor.typed != 1 { return 4; }
+    let wrapped = match rastro::fields!(s = debug("a\t\n\""), data = debug(b"AZ"), n = display(-2i64),
+        d = %0.00000001f64, f = ?0.1f32, neg = %-0.0f64) { Ok(v) => v, _ => return 5 };
+    if !same(&wrapped, b"s", b"\"a\\t\\n\\\"\"") || !same(&wrapped, b"data", b"[65, 90]") { return 6; }
+    if !same(&wrapped, b"n", b"-2") || !same(&wrapped, b"d", b"0.00000001") { return 7; }
+    if !same(&wrapped, b"f", b"0.1") || !same(&wrapped, b"neg", b"-0") { return 8; }
+    let mut calls = 0u32;
+    match rastro::fields!(a = ?"12345678901234567890123456789012345678901234567", b = %tick(&mut calls)) {
+        Err(Error::TextTooLong) => {}, _ => return 9,
+    }
+    if calls != 0 { return 10; }
+    match rastro::fields!(a = ?"1234567890123456789012345678901234567890123456") {
+        Ok(_) => {}, _ => return 11,
+    }
+    match rastro::fields!(d = %f64::from_bits(1)) { Err(Error::TextTooLong) => {}, _ => return 12 }
+    let mut d = rastro::Dispatch::new(rastro::Registry::<8>::new());
+    let code = rastro::dispatcher::with_default(&mut d, emit);
+    if code != 0 { return code; }
+    let log = d.subscriber();
+    match log.get(0) {
+        Ok(rastro::Notification::NewSpan(_, _, values)) => {
+            if !same(values, b"task", b"\"upload\"") || !same(values, b"id", b"1") { return 13; }
+        },
+        _ => return 14,
+    }
+    match log.get(1) {
+        Ok(rastro::Notification::Event(e)) => {
+            if !same(&e.fields, b"task", b"upload") || !same(&e.fields, b"id", b"2") { return 15; }
+            match e.fields.iter().next() {
+                core::Option::Some(f) => if !f.name.is(b"message") { return 16; },
+                _ => return 17,
+            }
+        },
+        _ => return 18,
+    }
+    0
+}
+
+#[derive(Drop)]
+struct Counts { typed: u32, formatted: u32 }
+impl Visit for Counts {
+    fn record(&mut self, field: &Field) { self.typed += 1; }
+    fn record_debug(&mut self, field: &Field, value: &Text) { self.formatted += 1; }
+}
+
+fn tick(calls: &mut u32) -> u32 { *calls += 1; *calls }
+
+fn emit() -> u8 {
+    let mut calls = 0u32;
+    let task = "upload";
+    let s = match rastro::info_span!("job", ?task, id = %tick(&mut calls)) {
+        Ok(v) => v, _ => return 19,
+    };
+    match rastro::info!(target: "api", parent: rastro::subscriber::Parent::Span(s),
+        %task, id = ?tick(&mut calls), "accepted") { Ok(true) => {}, _ => return 20 }
+    if calls != 2 { return 21; }
+    if let Err(_) = s.try_close() { return 22; }
+    0
+}
+
+fn matches<const N: usize>(selector: &[u8; N], debug: bool, regex: bool, expected: bool) -> bool {
+    use rastro::layer::SubscriberExt;
+    let filter = match rastro::EnvFilter::builder().with_regex(regex).parse(selector) {
+        Ok(f) => f, _ => return false,
+    };
+    let mut d = rastro::Dispatch::new(rastro::Registry::<8>::new().with(filter));
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record_formatted("x", &"kiwi", debug) { return false; }
+    let id = rastro::Span::request(42);
+    match rastro::info_span!(d, id, b"api", b"work", fields) { Ok(true) => {}, _ => return false }
+    if let Err(_) = d.enter(id) { return false; }
+    let ok = match rastro::debug!(d, b"api", b"inside", Fields::new()) {
+        Ok(v) => v == expected, _ => false,
+    };
+    if let Err(_) = d.exit(id) { return false; }
+    if let Err(_) = d.try_close(id) { return false; }
+    ok
+}
+
+fn indexed() -> u8 {
+    let mut n = 0u32;
+    let fields = match rastro::fields!("{1} {} {1} {} {0}", tick(&mut n), tick(&mut n)) {
+        Ok(v) => v, _ => return 60,
+    };
+    if n != 2 || !same(&fields, b"message", b"2 1 2 2 1") { return 61; }
+    let mixed = match rastro::fields!(id = true, "{user:?}/{0:06}/{user}/{code:+04}", -12i32,
+        code = tick(&mut n), user = "job") {
+        Ok(v) => v, _ => return 62,
+    };
+    if n != 3 || !same(&mixed, b"message", b"\"job\"/-00012/job/+003") { return 63; }
+    let unicode = match rastro::fields!("{v:*^6.2}|{1:>5}|{0:<4}", 1u32, false, v = "hé🙂") {
+        Ok(v) => v, _ => return 64,
+    };
+    if !same(&unicode, b"message", b"**h\xc3\xa9**|false|1   ") { return 65; }
+    match rastro::fields!("{n}", n = 1u32, n = 2u32) { Err(Error::Duplicate) => {}, _ => return 66 }
+    match rastro::fields!("{0} {1}", 2u32) { Err(Error::Missing) => {}, _ => return 67 }
+    match rastro::fields!("{n} {0}", n = 1u32, 2u32) { Err(Error::Rejected) => {}, _ => return 68 }
+    match rastro::fields!("{0:49}", 1u32) { Err(Error::TextTooLong) => {}, _ => return 69 }
+    let rounded = match rastro::fields!("{0:.1} {1:.1} {2:.2} {3:+07.2}", 1.25f64, 1.75f32, 9.999f64, -0.0f64) {
+        Ok(v) => v, _ => return 70,
+    };
+    if !same(&rounded, b"message", b"1.2 1.8 10.00 -000.00") { return 81; }
+    match rastro::fields!("{0:48}", "é") { Err(Error::TextTooLong) => {}, _ => return 71 }
+    let mut msg = rastro::field::Message::new("{0:25}{0:25}");
+    match msg.argument(&1u32) { Err(Error::TextTooLong) => {}, _ => return 72 }
+    if let Ok(_) = msg.finish(&Fields::new()) { return 73; }
+    let mut d = rastro::Dispatch::new(rastro::Registry::<8>::new());
+    let rc = rastro::dispatcher::with_default(&mut d, named_events);
+    if rc != 0 { return rc; }
+    match d.subscriber().get(0) {
+        Ok(rastro::Notification::Event(e)) => if !same(&e.fields, b"message", b"2:1/2") { return 74; },
+        _ => return 75,
+    }
+    match d.subscriber().get(1) {
+        Ok(rastro::Notification::Event(e)) => if !same(&e.fields, b"message", b"x=+003") { return 76; },
+        _ => return 77,
+    }
+    0
+}
+
+fn named_events() -> u8 {
+    let mut n = 0u32;
+    if let Err(_) = rastro::info!("{b}:{a}/{b}", a = tick(&mut n), b = tick(&mut n)) { return 78; }
+    if let Err(_) = rastro::warn!(parent: rastro::subscriber::Parent::Root,
+        "{}={v:+04}", "x", v = tick(&mut n)) { return 79; }
+    if n == 3 { 0 } else { 80 }
+}

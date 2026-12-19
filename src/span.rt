@@ -9,7 +9,50 @@ pub struct Entered<'a, S: Subscriber> {
 }
 
 impl Span {
+    /// No live span. Registration reserves ID zero.
+    pub fn none() -> Span { Span { trace_id: 0, span_id: 0, parent_id: 0 } }
+
+    pub fn is_none(&self) -> bool {
+        self.span_id == 0 && self.trace_id == 0 && self.parent_id == 0
+    }
+
+    pub fn is_disabled(&self) -> bool { self.is_none() }
+
+    pub fn id(&self) -> core::Option<u64> {
+        if self.is_disabled() { core::Option::None } else { core::Option::Some(self.span_id) }
+    }
+
+    pub fn current() -> Span {
+        match crate::dispatcher::current_span() {
+            crate::subscriber::Parent::Root => Span::none(),
+            crate::subscriber::Parent::Span(s) => s,
+        }
+    }
+
+    pub fn or_current(self) -> Span {
+        if self.is_disabled() { Span::current() } else { self }
+    }
+
+    /// Release a span through the active default. Closing a disabled span
+    /// is a no-op. Copies of this handle do not extend registration.
+    pub fn try_close(self) -> Result<bool, Error> {
+        if self.is_disabled() { return Ok(false); }
+        crate::dispatcher::try_close(self)
+    }
+
+    pub fn in_scope<T: Drop>(&self, f: fn() -> T) -> Result<T, Error> {
+        if self.is_disabled() { return Ok(f()); }
+        match crate::dispatcher::enter(*self) {
+            Err(e) => return Err(e), Ok(false) => return Err(Error::InvalidSpan), _ => {},
+        }
+        let result = f();
+        match crate::dispatcher::exit(*self) {
+            Ok(true) => Ok(result), Ok(false) => Err(Error::Unbalanced), Err(e) => Err(e),
+        }
+    }
+
     pub fn entered<'a, S: Subscriber>(&self, dispatch: &'a mut Dispatch<S>) -> Result<Entered<'a, S>, Error> {
+        if self.is_disabled() { return Ok(Entered { dispatch, span: *self, active: false }); }
         if let Err(e) = dispatch.enter(*self) { return Err(e); }
         Ok(Entered { dispatch, span: *self, active: true })
     }
@@ -28,12 +71,19 @@ impl<'a, S: Subscriber> Entered<'a, S> {
         self.dispatch.event(metadata, fields)
     }
 
+    pub fn event_child_of(&mut self, parent: crate::subscriber::Parent, metadata: Metadata, fields: Fields)
+        -> Result<bool, Error> {
+        self.dispatch.event_child_of(parent, metadata, fields)
+    }
+
     pub fn record(&mut self, fields: Fields) -> Result<(), Error> {
+        if !self.active { return Ok(()); }
         self.dispatch.record(self.span, fields)
     }
 
     /// Use explicit exit if the subscriber's failure must be observed.
     pub fn exit(mut self) -> Result<(), Error> {
+        if !self.active { return Ok(()); }
         self.active = false;
         self.dispatch.exit(self.span)
     }
@@ -45,5 +95,40 @@ impl<'a, S: Subscriber> Drop for Entered<'a, S> {
             // A balanced exit restores the previous parent even if the sink is full.
             if let Err(_) = self.dispatch.exit(self.span) {}
         }
+    }
+}
+
+impl Span {
+    pub fn metadata(&self) -> core::Option<Metadata> {
+        crate::dispatcher::span_metadata(*self)
+    }
+
+    pub fn record<const N: usize>(&self, name: &[u8; N], value: crate::Value) -> Result<bool, Error> {
+        if self.is_disabled() { return Ok(false); }
+        let mut fields = Fields::new();
+        if let Err(e) = fields.record(name, value) { return Err(e); }
+        self.record_all(fields)
+    }
+
+    pub fn record_all(&self, fields: Fields) -> Result<bool, Error> {
+        if self.is_disabled() { return Ok(false); }
+        crate::dispatcher::record(*self, fields)
+    }
+
+    pub fn follows_from(&self, prior: Span) -> Result<bool, Error> {
+        if self.is_disabled() || prior.is_disabled() { return Ok(false); }
+        crate::dispatcher::record_follows_from(*self, prior)
+    }
+}
+
+impl Span {
+    pub fn field<const N: usize>(&self, name: &[u8; N]) -> core::Option<crate::field::DeclaredField> {
+        match crate::dispatcher::describe(*self) {
+            core::Option::Some((_, names)) => names.field(name),
+            core::Option::None => core::Option::None,
+        }
+    }
+    pub fn has_field<const N: usize>(&self, name: &[u8; N]) -> bool {
+        match self.field(name) { core::Option::Some(_) => true, _ => false }
     }
 }

@@ -1,0 +1,90 @@
+//! Exact unsigned scaling, specialized from Ravel's decimal conversion.
+//! A 48-byte selector needs at most 10^371 for the smallest subnormals.
+//! 1536 bits also cover normalization, margins and remainder doubling.
+#[derive(Drop)]
+pub(super) struct Big {
+    words: [u32; 48],
+    used: usize,
+}
+
+impl Big {
+    pub(super) fn new(v: u64) -> Big {
+        let mut words = [0u32; 48];
+        words[0] = (v & 4294967295) as u32;
+        words[1] = (v >> 32) as u32;
+        let used = if words[1] != 0 { 2usize } else if v != 0 { 1usize } else { 0usize };
+        Big { words, used }
+    }
+
+    pub(super) fn copy(&self) -> Big { Big { words: self.words, used: self.used } }
+
+    pub(super) fn bits(&self) -> i32 {
+        if self.used == 0 { return 0; }
+        let mut b = (self.used as i32 - 1) * 32;
+        let mut top = self.words[self.used - 1];
+        while top != 0 { top >>= 1; b += 1; }
+        b
+    }
+
+    pub(super) fn cmp(&self, other: &Big) -> i32 {
+        if self.used < other.used { return -1; }
+        if self.used > other.used { return 1; }
+        let mut i = self.used;
+        while i > 0 {
+            i -= 1;
+            if self.words[i] < other.words[i] { return -1; }
+            if self.words[i] > other.words[i] { return 1; }
+        }
+        0
+    }
+
+    pub(super) fn mul_add(&mut self, scale: u32, add: u32) {
+        let mut carry = add as u64;
+        let mut i = 0usize;
+        while i < self.used {
+            let v = self.words[i] as u64 * scale as u64 + carry;
+            self.words[i] = (v & 4294967295) as u32;
+            carry = v >> 32;
+            i += 1;
+        }
+        if carry != 0 {
+            self.words[self.used] = carry as u32;
+            self.used += 1;
+        }
+    }
+
+    pub(super) fn pow10(&mut self, mut places: i32) {
+        while places >= 9 { self.mul_add(1000000000, 0); places -= 9; }
+        let mut v = 1u32;
+        while places > 0 { v *= 10; places -= 1; }
+        if v != 1 { self.mul_add(v, 0); }
+    }
+
+    pub(super) fn shift(&mut self, bits: i32)
+        requires { 0 ≤ bits }
+    {
+        let whole = (bits / 32) as usize;
+        if whole > 0 && self.used != 0 {
+            let mut i = self.used;
+            while i > 0 { i -= 1; self.words[i + whole] = self.words[i]; }
+            while i < whole { self.words[i] = 0; i += 1; }
+            self.used += whole;
+        }
+        let rest = (bits % 32) as u32;
+        if rest > 0 { self.mul_add(1u32 << rest, 0); }
+    }
+
+    // The caller compares first. Use a spare high bit for each borrow.
+    pub(super) fn subtract(&mut self, other: &Big) {
+        let mut borrow = 0u64;
+        let mut i = 0usize;
+        while i < other.used || borrow != 0 {
+            let right = if i < other.used { other.words[i] as u64 } else { 0u64 };
+            let v = 4294967296u64 + self.words[i] as u64 - right - borrow;
+            self.words[i] = (v & 4294967295) as u32;
+            borrow = 1 - (v >> 32);
+            i += 1;
+        }
+        while self.used > 0 && self.words[self.used - 1] == 0 { self.used -= 1; }
+    }
+}

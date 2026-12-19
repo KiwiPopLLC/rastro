@@ -1,0 +1,112 @@
+//! Native worker isolation. Only atomic synchronization and owned integer
+//! results cross threads. Each thread installs and drops its own subscriber.
+use core::{worker, UnsafeCell};
+use rastro::{Fields, Registry, Span, Dispatch, LevelFilter};
+use rastro::fmt::Buffer;
+use rastro::subscriber::{self, Parent, SetGlobalDefaultError};
+use rastro::dispatcher;
+use rokio::task::spawn_blocking;
+
+fn has<const N: usize>(buf: &Buffer<256>, needle: &[u8; N]) -> bool {
+    let mut i = 0usize;
+    while i + N <= buf.len() {
+        let mut n = 0usize;
+        while n < N && buf.bytes()[i+n] == needle[n] { n += 1; }
+        if n == N { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn emit() -> bool {
+    match rastro::info!(b"work", b"event", Fields::new()) { Ok(true) => true, _ => false }
+}
+
+fn capture() -> Buffer<256> {
+    let fmt = rastro::fmt().with_env_filter(rastro::EnvFilter::new(b"info"))
+        .with_thread_names(true).with_thread_ids(true).without_time().json()
+        .with_writer(Buffer::<256>::new());
+    let mut d = Dispatch::new(fmt);
+    dispatcher::with_default(&mut d, emit);
+    d.into_inner().into_inner().into_writer()
+}
+
+static STARTED: UnsafeCell<u32> = UnsafeCell::new(0);
+
+fn rendezvous(bit: u32) -> bool {
+    // Both workers must have an active span before inspecting either one.
+    // Bound the wait so a worker creation failure cannot hang shutdown.
+    unsafe {
+        let p = STARTED.get();
+        loop {
+            let old = worker::load(p);
+            if worker::compare_exchange(p, old, old | bit) == old { break; }
+        }
+        worker::wake_all(p);
+        let mut i = 0usize;
+        while i < 40 {
+            let old = worker::load(p);
+            if old == 3 { return true; }
+            worker::timed_wait(p, old, 10000000);
+            i += 1;
+        }
+    }
+    false
+}
+
+fn job(bit: u32) -> u8 {
+    if emit() || !dispatcher::has_been_set() { return 1; }
+    match subscriber::set_global_default(Registry::<1>::new()) {
+        Err(SetGlobalDefaultError::WrongThread) => {}, _ => return 2,
+    }
+    let buf = capture();
+    if has(&buf, b"threadName") { return 3; }
+    let id = if has(&buf, b"\"threadId\":\"ThreadId(2)\"") { 2u8 }
+        else if has(&buf, b"\"threadId\":\"ThreadId(3)\"") { 3u8 } else { return 4; };
+    {
+        let guard = match subscriber::set_default(Registry::<6>::new()) { Ok(g) => g, _ => return 5 };
+        let span = Span::request(bit as u64);
+        if let Err(_) = rastro::info_span!(span, b"worker", b"inner", Fields::new()) { return 6; }
+        if let Err(_) = dispatcher::enter(span) { return 7; }
+        if bit < 4 && !rendezvous(bit) { return 8; }
+        if !emit() || subscriber::with_default(Registry::<0>::new(), emit) { return 9; }
+        match dispatcher::current_span() {
+            Parent::Span(s) => if s.trace_id != bit as u64 { return 10; }, _ => return 11,
+        }
+        if let Err(_) = dispatcher::exit(span) { return 12; }
+        if let Err(_) = dispatcher::try_close(span) { return 13; }
+    }
+    if emit() { return 14; }
+    let again = capture();
+    if id == 2 && !has(&again, b"ThreadId(2)") { return 15; }
+    if id == 3 && !has(&again, b"ThreadId(3)") { return 16; }
+    100 + id
+}
+
+async fn pair() -> u8 {
+    // The callback touches only worker-local dispatches and atomic counters.
+    let a = unsafe { spawn_blocking(job, 1u32) };
+    let b = unsafe { spawn_blocking(job, 2u32) };
+    let x = match a.await { Ok(v) => v, _ => return 17 };
+    let y = match b.await { Ok(v) => v, _ => return 18 };
+    if x < 100 { return x; }
+    if y < 100 { return y; }
+    if x == y { return 19; }
+    // Reuse an idle worker. Neither its registry nor its scope may survive.
+    match unsafe { spawn_blocking(job, 4u32) }.await {
+        Ok(v) => if v == x || v == y { 0 } else { 20 }, _ => 21,
+    }
+}
+
+pub fn run() -> u8 {
+    let buf = capture();
+    if !has(&buf, b"\"threadName\":\"main\",\"threadId\":\"ThreadId(1)\"") { return 22; }
+    let mut builder = rokio::runtime::Builder::new_current_thread();
+    let rt = match builder.max_blocking_threads(2).build() { Ok(v) => v, _ => return 23 };
+    let dispatch = Dispatch::new(Registry::<2>::new()).with_max_level(LevelFilter::INFO);
+    let guard = match dispatcher::set_default(dispatch) { Ok(g) => g, _ => return 24 };
+    if !emit() { return 25; }
+    match rt.block_on(pair()) { Ok(0) => {}, Ok(v) => return v, _ => return 26 }
+    if !emit() { return 27; }
+    0
+}

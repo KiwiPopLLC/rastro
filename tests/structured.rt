@@ -22,7 +22,20 @@ fn payload(calls: &mut usize) -> Fields {
     Fields::new()
 }
 
+#[derive(Drop)]
+struct Sum { total: u64 }
+impl Visit for Sum {
+    fn record(&mut self, field: &Field) { self.total += 1; }
+    fn record_u64(&mut self, field: &Field, value: u64) { self.total += value; }
+}
+
 fn filters() -> u8 {
+    let mut sum = Sum { total: 0 };
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"items", Value::U64(13)) { return 220; }
+    if let Err(_) = fields.record(b"ok", Value::Bool(true)) { return 221; }
+    fields.visit(&mut sum);
+    if sum.total != 14 { return 222; }
     let mut dispatch = Dispatch::new(Count { count: 0 }).with_max_level(LevelFilter::INFO);
     let mut attempts = 0usize;
     match rastro::info!(dispatch, b"api", b"request", payload(&mut attempts)) {
@@ -140,6 +153,8 @@ fn polls(span: Span, meta: Metadata) -> u8 {
 }
 
 pub fn run() -> u8 {
+    let fields_code = field_order();
+    if fields_code != 0 { return fields_code; }
     let f = filters();
     if f != 0 { return f; }
     let checked = fields();
@@ -148,6 +163,8 @@ pub fn run() -> u8 {
     let meta = match Metadata::new(b"http", b"request", Level::INFO) {
         Ok(m) => m, Err(_) => return 71,
     };
+    let rc = parents(span, meta);
+    if rc != 0 { return rc; }
     let status = spans(span, meta);
     if status != 0 { return status; }
     let next = polls(span, meta);
@@ -158,6 +175,24 @@ pub fn run() -> u8 {
 async fn pending() { rokio::task::yield_now().await; }
 
 fn targets(span: Span) -> u8 {
+    let raw = rastro::filter::Targets::new(Registry::<1>::new());
+    if let core::Option::Some(_) = raw.default_level() { return 210; }
+    let mut rules = match raw.with_default(LevelFilter::ERROR).with_target(b"api::db", LevelFilter::OFF) {
+        Ok(f) => f, _ => return 211,
+    };
+    if let Err(_) = rules.set_target(b"api", LevelFilter::INFO) { return 212; }
+    if let Err(_) = rules.set_target(b"web", LevelFilter::WARN) { return 220; }
+    let mut it = rules.iter();
+    match it.next() { core::Option::Some(p) => if !p.0.is(b"api::db") { return 221; }, _ => return 222 }
+    match it.next() { core::Option::Some(p) => if !p.0.is(b"web") { return 223; }, _ => return 224 }
+    match it.next() { core::Option::Some(p) => if !p.0.is(b"api") { return 225; }, _ => return 226 }
+    if let core::Option::Some(_) = it.next() { return 227; }
+    if rules.would_enable(b"api::db::pool", &Level::ERROR) { return 213; }
+    if !rules.would_enable(b"api::web", &Level::INFO) || rules.would_enable(b"API", &Level::INFO) { return 214; }
+    if !rules.would_enable(b"apix", &Level::INFO) { return 215; }
+    let meta = match Metadata::new(b"api::web", b"request", Level::INFO) { Ok(v) => v, _ => return 216 };
+    if !rules.enabled(&meta) { return 217; }
+    match rules.default_level() { core::Option::Some(f) => if f.enabled(Level::WARN) { return 218; }, _ => return 219 }
     let mut log = rastro::filter::Targets::new(Registry::<5>::new())
         .with_default(LevelFilter::ERROR);
     if let Err(_) = log.set_target(b"http", LevelFilter::TRACE) { return 72; }
@@ -185,5 +220,72 @@ fn targets(span: Span) -> u8 {
     match d.current_span() { Parent::Root => {}, _ => return 79 }
     if let Err(_) = d.try_close(span) { return 80; }
     if d.into_inner().into_inner().len() != 5 { return 81; }
+    0
+}
+
+fn explicit_root() -> u8 {
+    match rastro::info!(parent: Parent::Root, b"api", b"root", Fields::new()) {
+        Ok(true) => 0, _ => 231,
+    }
+}
+
+fn parents(span: Span, meta: Metadata) -> u8 {
+    let contextual = rastro::subscriber::Event::new(meta, Fields::new());
+    if contextual.is_root() || !contextual.is_contextual() { return 248; }
+    let root = rastro::subscriber::Event::new_child_of(Parent::Root, meta, Fields::new());
+    if !root.is_root() { return 249; }
+    let mut d = Dispatch::new(Registry::<6>::new()).with_max_level(LevelFilter::INFO);
+    let mut calls = 0usize;
+    match rastro::debug!(d, parent: Parent::Span(span), b"x", b"x", payload(&mut calls)) {
+        Ok(false) => if calls != 0 { return 232; }, _ => return 233,
+    }
+    match d.event_child_of(Parent::Span(span), meta, Fields::new()) {
+        Err(Error::InvalidSpan) => {}, _ => return 234,
+    }
+    if let Err(_) = d.new_span(span, meta, Fields::new()) { return 235; }
+    if let Err(_) = d.enter(span) { return 236; }
+    if rastro::dispatcher::with_default(&mut d, explicit_root) != 0 { return 237; }
+    if let Err(_) = d.event(meta, Fields::new()) { return 238; }
+    if let Err(_) = d.exit(span) { return 239; }
+    if let Err(_) = d.event_child_of(Parent::Span(span), meta, Fields::new()) { return 240; }
+    match d.subscriber().get(2) {
+        Ok(Notification::Event(e)) => if !e.is_root() || e.is_contextual() { return 241; },
+        _ => return 242,
+    }
+    match d.subscriber().get(3) {
+        Ok(Notification::Event(e)) => if !e.is_contextual() || e.is_root() { return 243; },
+        _ => return 244,
+    }
+    match d.subscriber().get(5) {
+        Ok(Notification::Event(e)) => match e.parent() {
+            core::Option::Some(s) => if s.trace_id != span.trace_id { return 245; },
+            _ => return 246,
+        },
+        _ => return 247,
+    }
+    0
+}
+
+fn field_order() -> u8 {
+    use core::Option::{Some, None};
+    let mut fields = Fields::new();
+    if !fields.is_empty() { return 151; }
+    if let Err(_) = fields.record(b"id", Value::U64(1)) { return 152; }
+    if let Err(_) = fields.record(b"ok", Value::Bool(true)) { return 153; }
+    if let Err(_) = fields.record(b"id", Value::U64(2)) { return 154; }
+    if let Some(_) = fields.field(b"missing") { return 155; }
+    match fields.field(b"id") {
+        Some(f) => match f.value { Value::U64(2) => {}, _ => return 156 },
+        None => return 157,
+    }
+    let meta = match Metadata::new(b"api", b"request", Level::INFO) { Ok(v) => v, _ => return 158 };
+    let event = rastro::subscriber::Event::new(meta, fields);
+    let mut it = event.fields();
+    if it.len() != 2 { return 159; }
+    match it.next_back() { Some(f) => if !f.name().is(b"ok") { return 160; }, None => return 161 }
+    match it.next() { Some(f) => if !f.name().is(b"id") { return 162; }, None => return 163 }
+    if it.len() != 0 { return 164; }
+    if let Some(_) = it.next_back() { return 165; }
+    if let Some(_) = it.next() { return 166; }
     0
 }

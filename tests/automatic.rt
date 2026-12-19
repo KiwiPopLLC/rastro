@@ -1,0 +1,84 @@
+use rastro::{Dispatch, Registry, Level, LevelFilter, Span, Notification};
+use rastro::subscriber::{Error, Parent};
+use rastro::dispatcher;
+
+fn tick(n: &mut u32) -> u32 { *n += 1; *n }
+
+fn inside() -> u8 {
+    let active = Span::current();
+    let child = match rastro::info_span!(target: "jobs", "parse", bytes = 42u32) {
+        Ok(s) => s, Err(_) => return 1,
+    };
+    if child.parent_id != active.span_id || child.trace_id != active.trace_id { return 2; }
+    if !child.has_field(b"bytes") { return 3; }
+    let other = match rastro::span!(parent: Parent::Root, Level::WARN, "other") {
+        Ok(s) => s, Err(_) => return 4,
+    };
+    if other.parent_id != 0 || other.trace_id == active.trace_id { return 5; }
+    let link = match rastro::error_span!(target: "jobs", parent: Parent::Span(other), "linked") {
+        Ok(s) => s, Err(_) => return 6,
+    };
+    if link.parent_id != other.span_id || link.trace_id != other.trace_id { return 7; }
+    match other.try_close() { Err(Error::HasChildren) => {}, _ => return 8 }
+    match active.try_close() { Err(Error::Active) => {}, _ => return 9 }
+    let mut n = 0u32;
+    let absent = match rastro::debug_span!("disabled", value = tick(&mut n)) {
+        Ok(s) => s, Err(_) => return 10,
+    };
+    if !absent.is_disabled() || n != 0 || absent.or_current().span_id != active.span_id { return 11; }
+    match absent.try_close() { Ok(false) => {}, _ => return 12 }
+    if let Err(_) = link.try_close() { return 13; }
+    if let Err(_) = other.try_close() { return 14; }
+    if let Err(_) = child.try_close() { return 15; }
+    0
+}
+
+fn tree() -> u8 {
+    let root = match rastro::info_span!("root") { Ok(s) => s, Err(_) => return 16 };
+    if root.is_disabled() || root.parent_id != 0 { return 17; }
+    match root.in_scope(inside) { Ok(0) => {}, Ok(n) => return n, Err(_) => return 18 }
+    if let Err(_) = root.try_close() { return 19; }
+    if let Ok(_) = root.try_close() { return 20; }
+    let next = match rastro::warn_span!("next") { Ok(s) => s, Err(_) => return 21 };
+    if next.span_id <= root.span_id || next.trace_id == root.trace_id { return 22; }
+    if let Err(_) = next.try_close() { return 23; }
+    0
+}
+
+fn capacity() -> u8 {
+    let manual = Span::request(2);
+    if let Err(_) = rastro::info_span!(manual, "manual", rastro::Fields::new()) { return 24; }
+    let mut live = [Span::none(); 7];
+    let mut i = 0usize;
+    while i < 7 {
+        let s = match rastro::trace_span!("open", slot = i as u64) { Ok(v) => v, Err(_) => return 25 };
+        if s.trace_id == 2 || s.span_id == 1 { return 26; }
+        live[i] = s;
+        i += 1;
+    }
+    match rastro::info_span!("full") { Err(Error::Full) => {}, _ => return 27 }
+    if let Err(_) = manual.try_close() { return 28; }
+    let last = match rastro::info_span!("retry") { Ok(s) => s, Err(_) => return 29 };
+    if last.span_id <= live[6].span_id { return 30; }
+    if let Err(_) = last.try_close() { return 31; }
+    while i > 0 {
+        i -= 1;
+        if let Err(_) = live[i].try_close() { return 32; }
+    }
+    0
+}
+
+pub fn run() -> u8 {
+    let mut d = Dispatch::new(Registry::<12>::new()).with_max_level(LevelFilter::INFO);
+    let rc = dispatcher::with_default(&mut d, tree);
+    if rc != 0 { return rc; }
+    if d.subscriber().len() != 12 { return 33; }
+    match d.subscriber().get(2) {
+        Ok(Notification::NewSpan(_, meta, _)) => {
+            if !meta.name().is(b"parse") || !meta.target().is(b"jobs") { return 34; }
+        }
+        _ => return 35,
+    }
+    let mut full = Dispatch::new(Registry::<18>::new());
+    dispatcher::with_default(&mut full, capacity)
+}

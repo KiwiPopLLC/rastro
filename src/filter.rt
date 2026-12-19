@@ -1,6 +1,6 @@
-//! Exact, case-sensitive target overrides. Filtering a span also filters
+//! Case-sensitive, longest-prefix target overrides. Filtering a span also filters
 //! registration, so its children must use a live parent.
-use crate::subscriber::{Error, LevelFilter, Metadata, Notification, Subscriber};
+use crate::subscriber::{Error, Level, LevelFilter, Metadata, Notification, Subscriber};
 use crate::Text;
 
 #[derive(Copy, Drop)]
@@ -10,16 +10,18 @@ enum Rule { Empty, Target(Text, LevelFilter) }
 pub struct Targets<S> {
     inner: S,
     default: LevelFilter,
+    explicit: bool,
     rules: [Rule; 8],
 }
 
 impl<S: Subscriber> Targets<S> {
     pub fn new(inner: S) -> Targets<S> {
-        Targets { inner, default: LevelFilter::OFF, rules: [Rule::Empty; 8] }
+        Targets { inner, explicit: false, default: LevelFilter::OFF, rules: [Rule::Empty; 8] }
     }
 
     pub fn with_default(mut self, default: LevelFilter) -> Targets<S> {
         self.default = default;
+        self.explicit = true;
         self
     }
 
@@ -35,8 +37,46 @@ impl<S: Subscriber> Targets<S> {
             i += 1;
         }
         if i == 8 { return Err(Error::Full); }
+        // Keep the most specific rule first. Equal lengths use reverse
+        // lexical order, as in tracing-subscriber's StaticDirective.
+        while i > 0 {
+            match self.rules[i - 1] {
+                Rule::Target(prev, _) => if !precedes(&text, &prev) { break; },
+                Rule::Empty => break,
+            }
+            self.rules[i] = self.rules[i - 1];
+            i -= 1;
+        }
         self.rules[i] = Rule::Target(text, level);
         Ok(())
+    }
+
+    pub fn default_level(&self) -> core::Option<LevelFilter> {
+        if self.explicit { core::Option::Some(self.default) } else { core::Option::None }
+    }
+
+    pub fn with_target<const N: usize>(mut self, name: &[u8; N], level: LevelFilter)
+        -> Result<Self, Error> where S: Drop {
+        match self.set_target(name, level) { Ok(()) => Ok(self), Err(e) => Err(e) }
+    }
+
+    pub fn would_enable<const N: usize>(&self, name: &[u8; N], level: &Level) -> bool {
+        self.allows(name, N, *level)
+    }
+
+    pub fn iter(&self) -> Iter<'_> { Iter { rules: &self.rules, at: 0 } }
+
+    fn allows<const N: usize>(&self, target: &[u8; N], len: usize, level: Level) -> bool {
+        let mut it = self.iter();
+        while let core::Option::Some(pair) = it.next() {
+            let name = pair.0;
+            if name.len() <= len && name.len() <= N {
+                let mut i = 0usize;
+                while i < name.len() && name.bytes()[i] == target[i] { i += 1; }
+                if i == name.len() { return pair.1.enabled(level); }
+            }
+        }
+        self.default.enabled(level)
     }
 
     pub fn inner(&self) -> &S { &self.inner }
@@ -45,17 +85,20 @@ impl<S: Subscriber> Targets<S> {
 
 impl<S: Subscriber> Subscriber for Targets<S> {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        let mut i = 0usize;
-        while i < 8 {
-            match &self.rules[i] {
-                Rule::Empty => break,
-                Rule::Target(target, level) => if target.equals(&metadata.target) {
-                    return level.enabled(metadata.level) && self.inner.enabled(metadata);
-                },
-            }
-            i += 1;
-        }
-        self.default.enabled(metadata.level) && self.inner.enabled(metadata)
+        self.allows(metadata.target.bytes(), metadata.target.len(), metadata.level) && self.inner.enabled(metadata)
+    }
+
+    fn event_enabled(&self, event: &crate::subscriber::Event, scope: &crate::subscriber::Scope) -> bool {
+        self.inner.event_enabled(event, scope)
+    }
+
+    fn accepts_span(&self, meta: &Metadata, fields: &crate::Fields, scope: &crate::subscriber::Scope) -> bool {
+        self.inner.accepts_span(meta, fields, scope)
+    }
+
+    fn enabled_in(&self, metadata: &Metadata, span: bool, scope: &crate::subscriber::Scope) -> bool {
+        self.allows(metadata.target.bytes(), metadata.target.len(), metadata.level)
+            && self.inner.enabled_in(metadata, span, scope)
     }
 
     fn record(&mut self, notification: Notification) -> Result<(), Error> {
@@ -63,5 +106,64 @@ impl<S: Subscriber> Subscriber for Targets<S> {
     }
 }
 
-mod env;
-pub use env::{EnvFilter, ParseError, ParseErrorKind};
+mod pattern;
+pub mod env;
+pub use env::{Builder, Directive, EnvFilter, ParseError, ParseErrorKind, FromEnvError};
+
+fn precedes(a: &Text, b: &Text) -> bool {
+    if a.len() != b.len() { return a.len() > b.len(); }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a.bytes()[i] != b.bytes()[i] { return a.bytes()[i] > b.bytes()[i]; }
+        i += 1;
+    }
+    false
+}
+
+#[derive(Drop)]
+pub struct Iter<'a> { rules: &'a [Rule; 8], at: usize }
+
+impl<'a> Iter<'a> {
+    pub fn next(&mut self) -> core::Option<(&'a Text, LevelFilter)> {
+        if self.at == 8 { return core::Option::None; }
+        match &self.rules[self.at] {
+            Rule::Empty => core::Option::None,
+            Rule::Target(text, filter) => {
+                self.at += 1;
+                core::Option::Some((text, *filter))
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct FilterFn { predicate: fn(&Metadata) -> bool }
+
+pub fn filter_fn(predicate: fn(&Metadata) -> bool) -> FilterFn { FilterFn::new(predicate) }
+
+impl FilterFn {
+    pub fn new(predicate: fn(&Metadata) -> bool) -> Self { FilterFn { predicate } }
+}
+
+impl crate::layer::Layer for FilterFn {
+    fn enabled(&self, metadata: &Metadata) -> bool { (self.predicate)(metadata) }
+}
+
+#[derive(Drop)]
+pub struct DynFilterFn { predicate: fn(&Metadata, &crate::subscriber::Scope) -> bool }
+
+pub fn dynamic_filter_fn(predicate: fn(&Metadata, &crate::subscriber::Scope) -> bool) -> DynFilterFn {
+    DynFilterFn::new(predicate)
+}
+
+impl DynFilterFn {
+    pub fn new(predicate: fn(&Metadata, &crate::subscriber::Scope) -> bool) -> Self {
+        DynFilterFn { predicate }
+    }
+}
+
+impl crate::layer::Layer for DynFilterFn {
+    fn enabled_in(&self, meta: &Metadata, _span: bool, scope: &crate::subscriber::Scope) -> bool {
+        (self.predicate)(meta, scope)
+    }
+}

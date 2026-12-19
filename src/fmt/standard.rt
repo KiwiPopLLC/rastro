@@ -1,0 +1,530 @@
+//! Standard tracing-subscriber entry points.
+use super::{Subscriber, Writer};
+use crate::{LevelFilter, EnvFilter};
+use crate::subscriber::Error;
+use crate::util::TryInitError;
+
+#[derive(Drop)]
+pub struct Stdout {}
+
+impl Writer for Stdout {
+    fn write<const N: usize>(&mut self, bytes: &[u8; N], len: usize) -> Result<(), Error> {
+        if len > N { return Err(Error::Rejected); }
+        let mut pos = 0usize;
+        while pos < len {
+            // The checked suffix is borrowed for this synchronous write.
+            let n = unsafe { os::write(1, &raw const bytes[pos], len - pos) };
+            if n == -4 { continue; }
+            if n <= 0 { return Err(Error::Rejected); }
+            pos += n as usize;
+        }
+        Ok(())
+    }
+}
+
+fn timestamp() -> Result<crate::Text, Error> {
+    match super::time::system_clock(0) { // CLOCK_REALTIME
+        Some(ns) => super::time::utc(ns),
+        core::Option::None => Err(Error::Rejected),
+    }
+}
+
+pub fn fmt() -> Subscriber<Stdout> { Subscriber::builder() }
+pub fn layer() -> Subscriber<Stdout> { fmt().with_max_level(LevelFilter::TRACE) }
+
+impl Subscriber<Stdout> {
+    pub fn builder() -> Self {
+        let mut builder = Subscriber::new(Stdout {}).with_timer(super::Timer::Custom(timestamp)).with_max_level(LevelFilter::INFO);
+        builder.standard = true;
+        builder.ansi = default_ansi();
+        builder
+    }
+}
+
+impl<W: Writer> Subscriber<W> {
+    pub fn finish(self) -> Self { self }
+    pub fn try_init(self) -> Result<(), TryInitError> where W: Drop + 'static {
+        crate::subscriber::set_global_default(self)
+    }
+    pub fn init(self) -> Result<(), TryInitError> where W: Drop + 'static { self.try_init() }
+}
+
+impl<W: Writer> crate::layer::Layered<EnvFilter, Subscriber<W>> {
+    pub fn finish(self) -> Self { self }
+}
+
+pub fn try_init() -> Result<(), TryInitError> {
+    fmt().with_env_filter(EnvFilter::from_default_env()).try_init()
+}
+
+pub fn init() -> Result<(), TryInitError> { try_init() }
+
+use super::{Context, Line};
+use crate::{Field, Text, Value, Metadata, Notification, Level};
+use crate::subscriber::{Event, Parent};
+use core::Option::Some;
+
+impl<W: Writer> crate::layer::Layer for Subscriber<W> {
+    fn enabled(&self, meta: &Metadata) -> bool { self.level.enabled(meta.level) }
+    fn on_notification(&mut self, notification: &Notification) {
+        // Layer callbacks are infallible. Direct subscriber use reports
+        // formatting or writer failures to the dispatcher.
+        if self.standard {
+            if let Ok(update) = self.pending(notification) {
+                self.standard_record(notification, update, false);
+            }
+        } else { crate::subscriber::Subscriber::record(self, *notification); }
+    }
+}
+
+impl Line {
+    fn style<const N: usize>(&mut self, code: &[u8; N]) {
+        if self.ansi { self.raw(code); }
+    }
+    fn reset(&mut self) { self.style(b"\x1b[0m"); }
+
+    // tracing-subscriber stores JSON span fields in an ordered map. Keep
+    // event visitation and the caller's original field order independent.
+    pub(super) fn span_fields(&mut self, fields: &crate::Fields) {
+        let mut iter = fields.iter();
+        let first = match iter.next() { Some(f) => f, _ => return };
+        let mut sorted = [first; 6];
+        let mut len = 1usize;
+        while let Some(field) = iter.next() {
+            let mut pos = len;
+            while pos > 0 && before(&field.name, &sorted[pos - 1].name) {
+                sorted[pos] = sorted[pos - 1];
+                pos -= 1;
+            }
+            sorted[pos] = field;
+            len += 1;
+        }
+        let mut i = 0usize;
+        while i < len {
+            let f = sorted[i];
+            if let Value::Bytes(bytes) = &f.value {
+                if !self.first { self.byte(b','); }
+                self.first = false;
+                self.quoted(&f.name);
+                self.raw(b":[");
+                let mut j = 0usize;
+                while j < bytes.len() {
+                    if j != 0 { self.byte(b','); }
+                    self.unsigned(bytes.bytes()[j] as u64);
+                    j += 1;
+                }
+                self.byte(b']');
+            } else { crate::field::Visit::record(self, f); }
+            i += 1;
+        }
+    }
+
+    pub(super) fn plain(&mut self, text: &Text) {
+        let mut i = 0usize;
+        while i < text.len() {
+            let b = text.bytes()[i];
+            // Prevent application text from injecting terminal escapes.
+            if b == 27 { self.raw(b"\\x1b"); } else { self.byte(b); }
+            i += 1;
+        }
+    }
+
+    pub(super) fn standard_field(&mut self, field: &Field) {
+        if !self.first {
+            if self.pretty { self.byte(b','); }
+            self.byte(b' ');
+        }
+        self.first = false;
+        if field.name.is(b"message") {
+            if let Value::Text(t) = &field.value { self.plain(t); return; }
+        } else {
+            self.style(b"\x1b[3m");
+            self.plain(&field.name);
+            self.reset();
+            self.style(b"\x1b[2m");
+            if self.pretty { self.raw(b": "); } else { self.byte(b'='); }
+            self.reset();
+        }
+        if self.durations && (field.name.is(b"time.busy") || field.name.is(b"time.idle")) {
+            if let Value::Text(t) = &field.value { self.plain(t); return; }
+        }
+        self.value(&field.value);
+    }
+
+    fn label(&mut self, level: Level) {
+        if level.equals(Level::INFO) { self.style(b"\x1b[32m"); }
+        else if level.equals(Level::WARN) { self.style(b"\x1b[33m"); }
+        else if level.equals(Level::ERROR) { self.style(b"\x1b[31m"); }
+        else if level.equals(Level::DEBUG) { self.style(b"\x1b[34m"); }
+        else { self.style(b"\x1b[35m"); }
+        let name = level.as_str();
+        if name.len() == 4 { self.byte(b' '); }
+        let mut i = 0usize;
+        while i < name.len() { self.byte(name.as_bytes()[i]); i += 1; }
+        self.reset();
+        self.byte(b' ');
+    }
+
+    fn thread_id(&mut self, id: u64, pad: bool) {
+        self.raw(b"ThreadId(");
+        if pad && id < 10 { self.byte(48); }
+        self.unsigned(id);
+        self.byte(41);
+    }
+
+    fn location_label<const N: usize>(&mut self, name: &[u8; N]) {
+        self.style(b"\x1b[2;3m");
+        self.raw(name);
+        self.reset();
+        self.byte(32);
+    }
+
+    fn colon(&mut self) {
+        self.style(b"\x1b[2m");
+        self.byte(b':');
+        self.reset();
+    }
+}
+
+impl<W: Writer> Subscriber<W> {
+    pub(super) fn thread_fields(&self, line: &mut Line) {
+        if !self.thread_ids && !self.thread_names { return; }
+        let id = crate::thread::id();
+        if self.thread_names {
+            if id == 1 {
+                line.key(b"threadName");
+                line.raw(b"\"main\"");
+            } else if !self.thread_ids {
+                line.key(b"threadName");
+                line.byte(34);
+                line.thread_id(id, false);
+                line.byte(34);
+            }
+        }
+        if self.thread_ids {
+            line.key(b"threadId");
+            line.byte(34);
+            line.thread_id(id, false);
+            line.byte(34);
+        }
+    }
+
+    fn thread_label(&self, line: &mut Line) {
+        if !self.thread_ids && !self.thread_names { return; }
+        let id = crate::thread::id();
+        if self.thread_names && id == 1 {
+            line.raw(b"main");
+            if !self.pretty || self.thread_ids { line.byte(32); }
+        }
+        if self.thread_ids || (id != 1 && !self.pretty) {
+            line.thread_id(id, !self.pretty);
+            if !self.pretty { line.byte(32); }
+        }
+    }
+
+    fn standard_json(&self, line: &mut Line, event: &Event) {
+        let meta = &event.metadata;
+        line.byte(b'{');
+        if let Some(t) = line.stamp { line.key(b"timestamp"); line.quoted(&t); }
+        if self.show_level { line.level(meta); }
+        if self.flatten {
+            line.first = line.storage.len == 1;
+            event.fields.visit(line);
+        } else { line.fields(&event.fields); }
+        if self.target { line.key(b"target"); line.quoted(&meta.target); }
+        if self.file {
+            if let Some(path) = meta.file() { line.key(b"filename"); line.quoted(path); }
+        }
+        if self.line_number {
+            if let Some(n) = meta.line() { line.number(b"line_number", n as u64); }
+        }
+        self.scope(line, event);
+        self.thread_fields(line);
+    }
+
+    pub(super) fn standard_event(&self, line: &mut Line, event: &Event, timed: bool) {
+        if self.json { self.standard_json(line, event); return; }
+        let meta = &event.metadata;
+        if self.pretty { line.raw(b"  "); }
+        if let Some(t) = line.stamp {
+            line.style(b"\x1b[2m");
+            line.plain(&t);
+            line.reset();
+            line.byte(b' ');
+        }
+        if self.show_level { line.label(meta.level); }
+        if !self.pretty { self.thread_label(line); }
+        let mut path = [0usize; 8];
+        let mut n = 0usize;
+        if let Parent::Span(s) = event.parent {
+            let mut id = s.span_id;
+            while id != 0 && n < 8 {
+                let i = self.find(s.trace_id, id);
+                if i == 8 { break; }
+                path[n] = i;
+                n += 1;
+                if let Context::Live(span, _, _) = self.contexts[i] { id = span.parent_id; }
+            }
+        }
+        if !self.pretty && n > 0 {
+            let mut j = n;
+            while j > 0 {
+                j -= 1;
+                if let Context::Live(_, m, fields) = &self.contexts[path[j]] {
+                    line.style(b"\x1b[1m");
+                    line.plain(&m.name);
+                    line.reset();
+                    if !self.compact && fields.len() != 0 {
+                        line.style(b"\x1b[1m");
+                        line.byte(b'{');
+                        line.reset();
+                        line.first = true;
+                        fields.visit(line);
+                        line.style(b"\x1b[1m");
+                        line.byte(b'}');
+                        line.reset();
+                    }
+                    line.colon();
+                }
+            }
+            line.byte(b' ');
+        }
+        let mut space = false;
+        let mut filename = false;
+        let number = if self.line_number { meta.line() } else { core::Option::None };
+        if self.target {
+            line.style(b"\x1b[2m");
+            line.plain(&meta.target);
+            line.reset();
+            line.colon();
+            space = true;
+        }
+        if self.file && !self.pretty {
+            if let Some(path) = meta.file() {
+                if space { line.byte(32); }
+                line.style(b"\x1b[2m");
+                line.plain(path);
+                filename = true;
+                line.reset();
+                line.colon();
+                space = true;
+            }
+        }
+        if !self.pretty || !self.file {
+            if let Some(no) = number {
+                if !self.compact && !self.pretty && self.target && !filename {
+                    line.byte(32);
+                }
+                line.style(b"\x1b[2m");
+                line.unsigned(no as u64);
+                if self.compact { line.reset(); line.colon(); }
+                else { line.byte(58); line.reset(); }
+                space = true;
+            }
+        }
+        if space || self.pretty { line.byte(32); }
+        line.first = true;
+        line.durations = timed;
+        event.fields.visit(line);
+        line.durations = false;
+        if self.pretty {
+            let mut located = false;
+            if self.file {
+                if let Some(path) = meta.file() {
+                    line.raw(b"\n    ");
+                    line.location_label(b"at");
+                    line.plain(path);
+                    if let Some(no) = number { line.byte(58); line.unsigned(no as u64); }
+                    located = true;
+                }
+            }
+            if self.thread_names || self.thread_ids {
+                if located { line.byte(32); } else { line.raw(b"\n    "); }
+                line.location_label(b"on");
+                self.thread_label(line);
+            }
+            let mut j = 0usize;
+            while j < n {
+                if let Context::Live(_, m, fields) = &self.contexts[path[j]] {
+                    line.raw(b"\n    in ");
+                    if self.target { line.plain(&m.target); line.raw(b"::"); }
+                    line.plain(&m.name);
+                    if fields.len() > 0 {
+                        line.raw(b" with ");
+                        line.first = true;
+                        fields.visit(line);
+                    }
+                }
+                j += 1;
+            }
+            line.byte(b'\n');
+        } else if self.compact {
+            while n > 0 {
+                n -= 1;
+                if let Context::Live(_, _, fields) = &self.contexts[path[n]] { fields.visit(line); }
+            }
+        }
+    }
+}
+
+fn default_ansi() -> bool {
+    let env = core::process::variables();
+    let mut i = 0usize;
+    while i < env.len() {
+        let start = i;
+        while i < env.len() && env.byte(i) != 0 { i += 1; }
+        if i - start > 9 {
+            let mut j = 0usize;
+            while j < 9 && env.byte(start + j) == b"NO_COLOR="[j] { j += 1; }
+            if j == 9 { return false; }
+        }
+        i += 1;
+    }
+    true
+}
+
+// Preserve the filter when the caller configures output after selecting
+// an EnvFilter. Selecting a different filter replaces the previous one.
+macro_rules! configure {
+    ($method:ident $(, $arg:ident: $ty:ty)*) => {
+        pub fn $method(self $(, $arg: $ty)*) -> Self {
+            let (env, sub) = self.into_parts();
+            sub.$method($($arg),*).with_env_filter(env)
+        }
+    };
+}
+
+impl<W: Writer> crate::layer::Layered<EnvFilter, Subscriber<W>> {
+    configure!(without_time);
+    configure!(with_span_clock, clock: fn() -> u64);
+    configure!(with_timer, timer: super::Timer);
+    configure!(with_ansi, yes: bool);
+    configure!(with_file, yes: bool);
+    configure!(with_line_number, yes: bool);
+    configure!(with_level, yes: bool);
+    configure!(with_thread_ids, yes: bool);
+    configure!(with_thread_names, yes: bool);
+    configure!(with_target, yes: bool);
+    configure!(with_span_events, spans: super::FmtSpan);
+    configure!(json);
+    configure!(compact);
+    configure!(pretty);
+    configure!(flatten_event, yes: bool);
+    configure!(with_current_span, yes: bool);
+    configure!(with_span_list, yes: bool);
+
+    pub fn with_writer<B: Writer>(self, writer: B) -> crate::layer::Layered<EnvFilter, Subscriber<B>>
+        where W: Drop {
+        let (env, sub) = self.into_parts();
+        sub.with_writer(writer).with_env_filter(env)
+    }
+    pub fn with_max_level(self, level: LevelFilter) -> Subscriber<W> {
+        self.into_inner().with_max_level(level)
+    }
+    pub fn with_env_filter(self, filter: EnvFilter) -> Self {
+        self.into_inner().with_env_filter(filter)
+    }
+    pub fn try_init(self) -> Result<(), TryInitError> where W: Drop + 'static {
+        crate::subscriber::set_global_default(self)
+    }
+    pub fn init(self) -> Result<(), TryInitError> where W: Drop + 'static { self.try_init() }
+}
+
+impl<W: Writer> Subscriber<W> {
+    pub(super) fn standard_record(&mut self, note: &Notification, update: (usize, Context),
+        propagate: bool) -> Result<(), Error> {
+        // Direct dispatch commits entry after a successful write but
+        // always commits exit. Infallible layer callbacks commit both.
+        let mut entering = false;
+        match note {
+            Notification::Event(_) => return self.write_line(note),
+            Notification::Record(_, _) => {
+                if update.0 < 8 { self.contexts[update.0] = update.1; }
+                return Ok(());
+            }
+            Notification::FollowsFrom(_, _) => return Ok(()),
+            Notification::NewSpan(_, _, _) => self.contexts[update.0] = update.1,
+            Notification::Enter(span) => {
+                if self.depth == 8 { return Err(Error::Full); }
+                self.entered[self.depth] = Parent::Span(*span);
+                self.depth += 1;
+                entering = true;
+            }
+            Notification::Exit(_) => {
+                if self.depth == 0 { return Err(Error::Unbalanced); }
+                self.depth -= 1;
+            }
+            Notification::Close(_) => {},
+        }
+        let mut rollback = core::Option::None;
+        if self.timing && self.spans.0 & super::FmtSpan::CLOSE.0 != 0 {
+            match note {
+                Notification::NewSpan(..) => {
+                    self.timings[update.0] = super::time::Timings::new(super::time::sample(&self.clock));
+                }
+                Notification::Enter(s) | Notification::Exit(s) => {
+                    let i = self.find(s.trace_id, s.span_id);
+                    if i < 8 {
+                        if entering { rollback = Some((i, self.timings[i])); }
+                        self.timings[i].change(entering, &self.clock);
+                    }
+                }
+                _ => {},
+            }
+        }
+        if self.spans.includes(note) {
+            let result = match note {
+                Notification::NewSpan(s, _, _) => self.lifecycle(*s, b"new"),
+                Notification::Enter(s) => self.lifecycle(*s, b"enter"),
+                Notification::Exit(s) => self.lifecycle(*s, b"exit"),
+                Notification::Close(s) => self.lifecycle(*s, b"close"),
+                _ => Ok(()),
+            };
+            if let Err(e) = result {
+                if propagate {
+                    if entering { self.depth -= 1; }
+                    if let Some((i, old)) = rollback { self.timings[i] = old; }
+                    if let Notification::NewSpan(_, _, _) = note { self.contexts[update.0] = Context::Empty; }
+                    return Err(e);
+                }
+            }
+        }
+        if let Notification::Close(_) = note {
+            if update.0 < 8 { self.contexts[update.0] = Context::Empty; }
+        }
+        Ok(())
+    }
+
+    fn lifecycle<const N: usize>(&mut self, span: crate::Span, name: &[u8; N]) -> Result<(), Error> {
+        let index = self.find(span.trace_id, span.span_id);
+        if index == 8 { return Err(Error::InvalidSpan); }
+        let meta = match self.contexts[index] {
+            Context::Live(_, meta, _) => meta, _ => return Err(Error::InvalidSpan),
+        };
+        let mut fields = crate::Fields::new();
+        let message = match Text::new(name) { Ok(t) => t, Err(e) => return Err(e) };
+        if let Err(e) = fields.record(b"message", Value::Text(message)) { return Err(e); }
+        let mut timed = false;
+        if self.timing && message.is(b"close") {
+            if let Some((busy, idle)) = self.timings[index].finish(&self.clock) {
+                let a = match super::time::duration(busy) { Ok(v) => v, Err(e) => return Err(e) };
+                let b = match super::time::duration(idle) { Ok(v) => v, Err(e) => return Err(e) };
+                if let Err(e) = fields.record(b"time.busy", Value::Text(a)) { return Err(e); }
+                if let Err(e) = fields.record(b"time.idle", Value::Text(b)) { return Err(e); }
+                timed = true;
+            }
+        }
+        let mut event = Event::new_child_of(Parent::Span(span), meta, fields);
+        event.current = if self.depth == 0 { Parent::Root } else { self.entered[self.depth - 1] };
+        self.render_line(&Notification::Event(event), timed)
+    }
+}
+
+fn before(left: &Text, right: &Text) -> bool {
+    let mut i = 0usize;
+    while i < left.len() && i < right.len() {
+        if left.bytes()[i] != right.bytes()[i] { return left.bytes()[i] < right.bytes()[i]; }
+        i += 1;
+    }
+    left.len() < right.len()
+}

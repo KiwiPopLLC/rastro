@@ -1,12 +1,16 @@
-//! Defaults for a single-threaded program. A synchronous scope or an
-//! individual future poll can override the process-wide fallback.
+//! Thread-local scoped defaults. The process-wide installation is owned
+//! by the main thread because subscribers need not support shared access.
 use core::{mem, UnsafeCell};
-use crate::{Dispatch, Metadata, Fields, Span};
+pub use crate::Dispatch;
+use crate::{Metadata, Fields, Span};
 use crate::subscriber::{Subscriber, Error, Parent};
 
+#[derive(Drop)]
 enum Action {
     Enabled(Metadata),
+    SpanEnabled(Metadata),
     Event(Metadata, Fields),
+    Child(Parent, Metadata, Fields),
     New(Span, Metadata, Fields),
     Enter(Span),
     Exit(Span),
@@ -18,20 +22,45 @@ enum Action {
 #[derive(Copy, Drop)]
 enum Slot {
     Empty,
-    Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent),
+    Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent, fn(*mut u8, Span) -> core::Option<(Metadata, crate::field::FieldSet)>,
+        fn(*mut u8, Parent, Metadata, Fields) -> Result<Span, Error>),
 }
 
-struct State { global: Slot, local: Slot, busy: bool }
-static STATE: UnsafeCell<State> = UnsafeCell::new(State {
-    global: Slot::Empty, local: Slot::Empty, busy: false,
-});
+#[derive(Copy, Drop)]
+struct State {
+    global: Slot, local: Slot, busy: bool,
+    head: *mut Node, depth: usize,
+}
+#[thread_local]
+static LOCAL: core::ThreadLocal<State>;
+static INSTALLED: UnsafeCell<u32> = UnsafeCell::new(0);
+
+fn local() -> *mut State {
+    // No pointer to this record is sent to a different thread or retained
+    // across a suspension. Owned nodes are released by their local guards.
+    unsafe { LOCAL.get_or_init(State {
+        head: 0 as *mut Node, depth: 0,
+        global: Slot::Empty, local: Slot::Empty, busy: false,
+    }) }
+}
+
+fn mark_installed() {
+    unsafe { core::worker::store(INSTALLED.get(), 1u32); }
+}
+
+/// Remains true after the first scoped or global dispatch is installed.
+pub fn has_been_set() -> bool {
+    unsafe { core::worker::load(INSTALLED.get()) != 0 }
+}
 
 fn handle<S: Subscriber>(ptr: *mut u8, action: Action) -> Result<bool, Error> {
     // Only bind::<S> pairs this callback with a pointer. The owner is live
     // for the whole call, and acquire prevents a second mutable reference.
     let d = unsafe { &mut *(ptr as *mut Dispatch<S>) };
     let result = match action {
+        Action::SpanEnabled(m) => return Ok(d.span_enabled(&m)),
         Action::Enabled(m) => return Ok(d.enabled(&m)),
+        Action::Child(p, m, f) => return d.event_child_of(p, m, f),
         Action::Event(m, f) => return d.event(m, f),
         Action::New(s, m, f) => return d.new_span(s, m, f),
         Action::Enter(s) => d.enter(s),
@@ -48,48 +77,254 @@ fn parent<S: Subscriber>(ptr: *mut u8) -> Parent {
     unsafe { (*(ptr as *mut Dispatch<S>)).current_span() }
 }
 
-fn bind<S: Subscriber>(ptr: *mut Dispatch<S>) -> Slot {
-    Slot::Bound(ptr as *mut u8, handle::<S>, parent::<S>)
+fn metadata<S: Subscriber>(ptr: *mut u8, span: Span) -> core::Option<(Metadata, crate::field::FieldSet)> {
+    // bind pairs this callback with a live Dispatch<S>. Return a copy so
+    // the borrow ends before the dispatch can be released or replaced.
+    unsafe { (*(ptr as *mut Dispatch<S>)).describe(span) }
 }
 
-// A nested trace from enabled(), record() or an observer is suppressed.
-// Never borrow the state across a call into a subscriber.
-fn acquire() -> Slot {
-    let state = unsafe { &mut *STATE.get() };
-    if state.busy { return Slot::Empty; }
-    let slot = match state.local { Slot::Empty => state.global, scoped => scoped };
-    if let Slot::Bound(_, _, _) = slot { state.busy = true; }
-    slot
+pub fn span_metadata(span: Span) -> core::Option<Metadata> {
+    match describe(span) {
+        core::Option::Some((meta, _)) => core::Option::Some(meta),
+        core::Option::None => core::Option::None,
+    }
+}
+
+pub(crate) fn describe(span: Span) -> core::Option<(Metadata, crate::field::FieldSet)> {
+    let current = acquire();
+    match current.slot {
+        Slot::Empty => core::Option::None,
+        Slot::Bound(ptr, _, _, lookup, _) => lookup(ptr, span),
+    }
+}
+
+fn create<S: Subscriber>(ptr: *mut u8, parent: Parent, meta: Metadata, fields: Fields) -> Result<Span, Error> {
+    // bind pairs the concrete dispatch with this callback. Current keeps
+    // its owner live and excludes concurrent access until the call ends.
+    let dispatch = unsafe { &mut *(ptr as *mut Dispatch<S>) };
+    dispatch.create_span_child_of(parent, meta, fields)
+}
+
+fn bind<S: Subscriber>(ptr: *mut Dispatch<S>) -> Slot {
+    Slot::Bound(ptr as *mut u8, handle::<S>, parent::<S>, metadata::<S>, create::<S>)
+}
+
+// Each owned default has a stable address and one guard. Only the active
+// callback may temporarily keep an unlinked entry alive. The singly linked
+// list contains owned nodes only, never pointers to borrowed stack frames.
+#[derive(Drop)]
+struct Node {
+    next: *mut Node,
+    depth: usize,
+    slot: Slot,
+    active: bool,
+    linked: bool,
+    destroy: fn(*mut Node),
+}
+
+#[repr(C)]
+#[derive(Drop)]
+struct Owned<S> { node: Node, dispatch: Dispatch<S> }
+
+pub struct DefaultGuard { node: *mut Node }
+
+fn destroy<S: Subscriber + Drop>(node: *mut Node) {
+    // Node is the first field of Owned<S>. Only set_default installs
+    // this destructor, and both the guard and callback have let go.
+    let bytes = ((mem::size_of::<Owned<S>>() + 4095) / 4096) * 4096;
+    unsafe {
+        mem::drop_in_place(node as *mut Owned<S>);
+        mem::unmap_pages(node as *mut u8, bytes);
+    }
+}
+
+/// Install an owned default on this thread until the guard drops.
+/// Use with_default for temporary borrows or WithSubscriber across awaits.
+pub fn set_default<S: Subscriber + Drop + 'static>(
+    dispatch: Dispatch<S>,
+) -> Result<DefaultGuard, SetGlobalDefaultError> {
+    let size = mem::size_of::<Owned<S>>();
+    if size > 18446744073709547520 || mem::align_of::<Owned<S>>() > 4096 {
+        return Err(SetGlobalDefaultError::Storage);
+    }
+    let bytes = ((size + 4095) / 4096) * 4096;
+    let p = unsafe { mem::map_pages(bytes) } as *mut Owned<S>;
+    if mem::addr(p) == 0 { return Err(SetGlobalDefaultError::Storage); }
+    // Initialize privately, then publish. No callbacks while the slot is borrowed.
+    unsafe {
+        let state = &mut *local();
+        let node = Node { next: state.head, depth: state.depth, slot: Slot::Empty,
+            active: false, linked: true, destroy: destroy::<S> };
+        mem::store(p, Owned { node, dispatch });
+        (*p).node.slot = bind(&raw mut (*p).dispatch);
+        state.head = p as *mut Node;
+        mark_installed();
+    }
+    Ok(DefaultGuard { node: p as *mut Node })
+}
+
+impl Drop for DefaultGuard {
+    fn drop(&mut self) {
+        let node = self.node;
+        // Guards can be moved and dropped out of order. Unlink this exact
+        // entry before running user Drop, which may itself emit events.
+        unsafe {
+            let mut link = &raw mut (*local()).head;
+            while mem::addr(*link) != mem::addr(node) {
+                // Never follow a null link if unsafe code sent a local
+                // guard to a worker. Only its owner may unlink the node.
+                if mem::addr(*link) == 0 { return; }
+                link = &raw mut (**link).next;
+            }
+            *link = (*node).next;
+            (*node).linked = false;
+            if !(*node).active {
+                let release = (*node).destroy;
+                release(node);
+            }
+        }
+    }
+}
+
+/// A temporary view passed to get_default. Its operations address the
+/// selected dispatch directly while recursive default lookups are disabled.
+pub struct Current { slot: Slot, owner: *mut Node }
+
+impl Current {
+    fn send(&mut self, action: Action) -> Result<bool, Error> {
+        match self.slot {
+            Slot::Empty => Ok(false),
+            Slot::Bound(ptr, call, _, _, _) => call(ptr, action),
+        }
+    }
+
+    pub fn enabled(&mut self, metadata: &Metadata) -> bool {
+        match self.send(Action::Enabled(*metadata)) { Ok(true) => true, _ => false }
+    }
+
+    pub fn span_enabled(&mut self, metadata: &Metadata) -> bool {
+        match self.send(Action::SpanEnabled(*metadata)) { Ok(true) => true, _ => false }
+    }
+
+    pub fn create_span(&mut self, meta: Metadata, fields: Fields) -> Result<Span, Error> {
+        let parent = self.current_span();
+        self.create_span_child_of(parent, meta, fields)
+    }
+
+    pub fn create_span_child_of(&mut self, parent: Parent, meta: Metadata, fields: Fields) -> Result<Span, Error> {
+        match self.slot {
+            Slot::Empty => Ok(Span::none()),
+            Slot::Bound(ptr, _, _, _, open) => open(ptr, parent, meta, fields),
+        }
+    }
+
+    pub fn new_span(&mut self, span: Span, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        self.send(Action::New(span, metadata, fields))
+    }
+    pub fn enter(&mut self, span: Span) -> Result<bool, Error> { self.send(Action::Enter(span)) }
+    pub fn exit(&mut self, span: Span) -> Result<bool, Error> { self.send(Action::Exit(span)) }
+    pub fn record(&mut self, span: Span, fields: Fields) -> Result<bool, Error> {
+        self.send(Action::Record(span, fields))
+    }
+    pub fn record_follows_from(&mut self, span: Span, prior: Span) -> Result<bool, Error> {
+        self.send(Action::Follows(span, prior))
+    }
+    pub fn try_close(&mut self, span: Span) -> Result<bool, Error> { self.send(Action::Close(span)) }
+
+    pub fn current_span(&self) -> Parent {
+        match self.slot {
+            Slot::Empty => Parent::Root,
+            Slot::Bound(ptr, _, read, _, _) => read(ptr),
+        }
+    }
+
+    pub fn event(&mut self, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        self.send(Action::Event(metadata, fields))
+    }
+
+    pub fn event_child_of(&mut self, parent: Parent, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        self.send(Action::Child(parent, metadata, fields))
+    }
+}
+
+impl Drop for Current {
+    fn drop(&mut self) {
+        if let Slot::Empty = self.slot { return; }
+        // The slot's last call has returned. A guard dropped by that call
+        // deferred destruction to us. Release the recursion lock first.
+        unsafe {
+            (*local()).busy = false;
+            let node = self.owner;
+            if mem::addr(node) != 0 {
+                (*node).active = false;
+                if !(*node).linked {
+                    let release = (*node).destroy;
+                    release(node);
+                }
+            }
+        }
+    }
+}
+
+fn acquire() -> Current {
+    let state = unsafe { &mut *local() };
+    let mut view = Current { slot: Slot::Empty, owner: 0 as *mut Node };
+    if state.busy { return view; }
+    let node = state.head;
+    // A newer borrowed scope hides older guards. An owned guard installed
+    // at the present depth takes precedence over the borrow.
+    if mem::addr(node) != 0 && unsafe { (*node).depth } == state.depth {
+        unsafe {
+            (*node).active = true;
+            view.slot = (*node).slot;
+        }
+        view.owner = node;
+    } else {
+        view.slot = match state.local { Slot::Empty => state.global, scoped => scoped };
+    }
+    if let Slot::Bound(_, _, _, _, _) = view.slot { state.busy = true; }
+    view
+}
+
+pub fn get_default<R>(f: fn(&mut Current) -> R) -> R {
+    let mut current = acquire();
+    f(&mut current)
+}
+
+pub fn get_current<R>(f: fn(&mut Current) -> R) -> core::Option<R> {
+    if unsafe { (*local()).busy } { return core::Option::None; }
+    core::Option::Some(get_default(f))
 }
 
 fn send(action: Action) -> Result<bool, Error> {
-    match acquire() {
-        Slot::Empty => Ok(false),
-        Slot::Bound(ptr, call, _) => {
-            let result = call(ptr, action);
-            unsafe { (*STATE.get()).busy = false; }
-            result
-        }
-    }
+    let mut current = acquire();
+    current.send(action)
 }
 
-pub fn current_span() -> Parent {
-    match acquire() {
-        Slot::Empty => Parent::Root,
-        Slot::Bound(ptr, _, read) => {
-            let span = read(ptr);
-            unsafe { (*STATE.get()).busy = false; }
-            span
-        }
-    }
+pub fn current_span() -> Parent { acquire().current_span() }
+
+pub fn span_enabled(metadata: &Metadata) -> bool {
+    match send(Action::SpanEnabled(*metadata)) { Ok(true) => true, _ => false }
 }
 
 pub fn enabled(metadata: &Metadata) -> bool {
     match send(Action::Enabled(*metadata)) { Ok(true) => true, _ => false }
 }
 
+pub fn event_child_of(parent: Parent, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+    send(Action::Child(parent, metadata, fields))
+}
+
 pub fn event(metadata: Metadata, fields: Fields) -> Result<bool, Error> {
     send(Action::Event(metadata, fields))
+}
+
+pub fn create_span(metadata: Metadata, fields: Fields) -> Result<Span, Error> {
+    acquire().create_span(metadata, fields)
+}
+
+pub fn create_span_child_of(parent: Parent, metadata: Metadata, fields: Fields) -> Result<Span, Error> {
+    acquire().create_span_child_of(parent, metadata, fields)
 }
 
 pub fn new_span(span: Span, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
@@ -105,13 +340,15 @@ pub fn record_follows_from(span: Span, prior: Span) -> Result<bool, Error> {
 pub fn try_close(span: Span) -> Result<bool, Error> { send(Action::Close(span)) }
 
 #[derive(Copy, Drop)]
-pub enum SetGlobalDefaultError { AlreadySet, Storage }
+pub enum SetGlobalDefaultError { AlreadySet, Storage, WrongThread }
 
 /// Install once. The process owns this dispatch until termination.
 pub fn set_global_default<S: Subscriber + Drop + 'static>(
     dispatch: Dispatch<S>
 ) -> Result<(), SetGlobalDefaultError> {
-    if let Slot::Bound(_, _, _) = unsafe { (*STATE.get()).global } {
+    // A non-shareable subscriber must stay on the installing thread.
+    if crate::thread::id() != 1 { return Err(SetGlobalDefaultError::WrongThread); }
+    if let Slot::Bound(_, _, _, _, _) = unsafe { (*local()).global } {
         return Err(SetGlobalDefaultError::AlreadySet);
     }
     let size = mem::size_of::<Dispatch<S>>();
@@ -125,7 +362,8 @@ pub fn set_global_default<S: Subscriber + Drop + 'static>(
     if mem::addr(ptr) == 0 { return Err(SetGlobalDefaultError::Storage); }
     unsafe {
         mem::store(ptr, dispatch);
-        (*STATE.get()).global = bind(ptr);
+        (*local()).global = bind(ptr);
+        mark_installed();
     }
     Ok(())
 }
@@ -136,15 +374,28 @@ pub fn set_global_default<S: Subscriber + Drop + 'static>(
 pub(crate) struct Scope { previous: Slot }
 
 pub(crate) unsafe fn scope<S: Subscriber>(dispatch: &mut Dispatch<S>) -> Scope {
-    let state = unsafe { &mut *STATE.get() };
+    let state = unsafe { &mut *local() };
     let previous = state.local;
+    state.depth += 1;
+    mark_installed();
     state.local = bind(&raw mut *dispatch);
     Scope { previous }
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        unsafe { (*STATE.get()).local = self.previous; }
+        // A guard may outlive a borrowed callback or poll. Move surviving
+        // entries to the enclosing depth before the borrow ends.
+        unsafe {
+            let state = &mut *local();
+            state.local = self.previous;
+            state.depth -= 1;
+            let mut node = state.head;
+            while mem::addr(node) != 0 && (*node).depth > state.depth {
+                (*node).depth = state.depth;
+                node = (*node).next;
+            }
+        }
     }
 }
 
@@ -170,7 +421,7 @@ impl<F: Future> WithSubscriber for F {
     }
 }
 
-impl<'a, F: Future + Drop, S: Subscriber> Future for WithDispatch<'a, F, S> {
+impl<'a, F: Future + Drop, S: Subscriber + Drop> Future for WithDispatch<'a, F, S> {
     type Output = F::Output;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // Poll only the disjoint pinned field before restoring the scope.

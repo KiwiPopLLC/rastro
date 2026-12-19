@@ -1,0 +1,254 @@
+//! Ordered Thompson machine for bounded field patterns. Build on the stack
+//! so snapshots keep only the original selector text.
+use crate::Text;
+
+#[derive(Copy, Drop)]
+enum Op { End, Jump, Fork(usize), Start, Finish, Byte(u8), Any, Class([u64; 2], bool) }
+
+#[derive(Copy, Drop)]
+struct Node { op: Op, next: usize }
+
+#[derive(Copy, Drop)]
+struct Group { head: usize, tail: usize, join: usize }
+
+#[derive(Drop)]
+struct Program { nodes: [Node; 100], len: usize }
+
+impl Program {
+    fn new() -> Program { Program { nodes: [Node { op: Op::End, next: 0 }; 100], len: 1 } }
+
+    // One terminal and two root nodes. Each of the 48 source bytes
+    // allocates at most two nodes, including groups and quantifiers.
+    fn emit(&mut self, op: Op) -> usize {
+        let pc = self.len;
+        self.nodes[pc].op = op;
+        self.len += 1;
+        pc
+    }
+
+    fn group(&mut self) -> Group {
+        let head = self.emit(Op::Jump);
+        Group { head, tail: head, join: self.emit(Op::Jump) }
+    }
+
+    fn compile(&mut self, text: &Text) -> Result<usize, usize> {
+        let s = text.bytes();
+        let n = text.len();
+        let mut g = self.group();
+        let mut stack = [g; 48];
+        let mut depth = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            let b = s[i];
+            i += 1;
+            if b == b'(' {
+                if i < n && s[i] == b'?' {
+                    if i + 1 >= n || s[i + 1] != b':' { return Err(i); }
+                    i += 2;
+                }
+                stack[depth] = g;
+                depth += 1;
+                g = self.group();
+                continue;
+            }
+            if b == b'|' {
+                self.nodes[g.tail].next = g.join;
+                g.tail = self.emit(Op::Jump);
+                let split = self.emit(Op::Fork(g.tail));
+                self.nodes[split].next = g.head;
+                g.head = split;
+                continue;
+            }
+            let mut first;
+            let mut last;
+            if b == b')' {
+                if depth == 0 { return Err(i - 1); }
+                self.nodes[g.tail].next = g.join;
+                first = g.head;
+                last = g.join;
+                depth -= 1;
+                g = stack[depth];
+            } else {
+                let op = match b {
+                    b'?' | b'*' | b'+' => return Err(i - 1),
+                    b'.' => Op::Any,
+                    b'^' => Op::Start,
+                    b'$' => Op::Finish,
+                    b'[' => {
+                        let neg = i < n && s[i] == b'^';
+                        if neg { i += 1; }
+                        let mut mask = [0u64; 2];
+                        let begin = i;
+                        while i < n && (s[i] != b']' || i == begin) {
+                            if s[i] == b'[' { return Err(i); }
+                            let mut lo = match byte(text, &mut i) { Ok(x) => x, Err(e) => return Err(e) };
+                            let mut hi = lo;
+                            if i + 1 < n && s[i] == b'-' && s[i + 1] != b']' {
+                                i += 1;
+                                hi = match byte(text, &mut i) { Ok(x) => x, Err(e) => return Err(e) };
+                                if hi < lo { return Err(i - 1); }
+                            }
+                            while lo <= hi {
+                                let k = (lo / 64) as usize;
+                                mask[k] = mask[k] | (1u64 << (lo % 64) as u64);
+                                lo += 1;
+                            }
+                        }
+                        if i == n { return Err(i); }
+                        i += 1;
+                        Op::Class(mask, neg)
+                    }
+                    _ => {
+                        i -= 1;
+                        match byte(text, &mut i) { Ok(x) => Op::Byte(x), Err(e) => return Err(e) }
+                    }
+                };
+                first = self.emit(op);
+                last = first;
+            }
+            if i < n && (s[i] == b'*' || s[i] == b'+' || s[i] == b'?') {
+                let q = s[i];
+                i += 1;
+                let lazy = i < n && s[i] == b'?';
+                if lazy { i += 1; }
+                let exit = self.emit(Op::Jump);
+                let split = self.emit(Op::Fork(if lazy { first } else { exit }));
+                self.nodes[split].next = if lazy { exit } else { first };
+                self.nodes[last].next = if q == b'?' { exit } else { split };
+                if q != b'+' { first = split; }
+                last = exit;
+            }
+            self.nodes[g.tail].next = first;
+            g.tail = last;
+        }
+        if depth != 0 { return Err(n); }
+        self.nodes[g.tail].next = g.join;
+        Ok(g.head)
+    }
+
+    // Visit each node at most once per input position. An earlier
+    // accepting path cuts off lower-priority alternatives and restarts.
+    // matchers tests the DFA's end-of-input state, so an earlier match
+    // alone cannot satisfy the selector.
+    fn run(&self, start: usize, value: &Text) -> bool {
+        let mut current = [0usize; 100];
+        let mut count = 0usize;
+        let mut restart = true;
+        let mut i = 0usize;
+        while i <= value.len() {
+            let end = i == value.len();
+            let b = if end { 0u8 } else { value.bytes()[i] };
+            let mut seen = [false; 100];
+            let mut next = [0usize; 100];
+            let mut len = 0usize;
+            let mut pending = [0usize; 100];
+            let mut index = 0usize;
+            while index < count || (restart && index == count) {
+                pending[0] = if index == count { start } else { current[index] };
+                index += 1;
+                let mut top = 1usize;
+                while top != 0 {
+                    top -= 1;
+                    let pc = pending[top];
+                    if seen[pc] { continue; }
+                    seen[pc] = true;
+                    let node = self.nodes[pc];
+                    let take = match node.op {
+                        Op::End => {
+                            if end { return true; }
+                            restart = false;
+                            index = count;
+                            break;
+                        }
+                        Op::Jump => { pending[top] = node.next; top += 1; continue; }
+                        Op::Fork(other) => {
+                            pending[top] = other;
+                            pending[top + 1] = node.next;
+                            top += 2;
+                            continue;
+                        }
+                        Op::Start => {
+                            if i == 0 { pending[top] = node.next; top += 1; }
+                            continue;
+                        }
+                        Op::Finish => {
+                            if end { pending[top] = node.next; top += 1; }
+                            continue;
+                        }
+                        Op::Any => b != 10,
+                        Op::Byte(x) => b == x,
+                        Op::Class(mask, neg) => {
+                            let yes = b < 128 && (mask[(b / 64) as usize] & (1u64 << (b % 64) as u64)) != 0;
+                            yes != neg
+                        }
+                    };
+                    if take && !end { next[len] = node.next; len += 1; }
+                }
+            }
+            if !restart && len == 0 { return false; }
+            current = next;
+            count = len;
+            if b >= 128 {
+                let width = crate::fmt::utf8_width(value, i);
+                if width == 0 { return false; }
+                i += width;
+            } else { i += 1; }
+        }
+        false
+    }
+}
+
+fn byte(text: &Text, i: &mut usize) -> Result<u8, usize> {
+    let b = text.bytes()[*i];
+    *i += 1;
+    if b != 92 { return Ok(b); }
+    if *i == text.len() { return Err(*i); }
+    let x = text.bytes()[*i];
+    *i += 1;
+    match x {
+        b'n' => Ok(10), b't' => Ok(9), b'r' => Ok(13),
+        _ => {
+            if (x >= 65 && x <= 90) || (x >= 97 && x <= 122) || (x >= 48 && x <= 57) {
+                return Err(*i - 1);
+            }
+            Ok(x)
+        }
+    }
+}
+
+pub(crate) fn validate(pattern: &Text) -> Result<usize, usize> {
+    let mut program = Program::new();
+    program.compile(pattern)
+}
+
+pub(crate) fn matches(pattern: &Text, value: &Text) -> bool {
+    let mut program = Program::new();
+    match program.compile(pattern) {
+        Ok(start) => program.run(start, value),
+        Err(_) => false,
+    }
+}
+
+// With regex disabled tracing-subscriber compares the Debug rendering
+// of &str, including quotes. Each formatted chunk must match a prefix.
+pub(crate) fn debug_matches(pattern: &Text, value: &Text) -> bool {
+    let p = pattern.bytes();
+    if pattern.len() < 2 || p[0] != 34 { return false; }
+    let mut at = 1usize;
+    let mut i = 0usize;
+    while i < value.len() {
+        let b = value.bytes()[i];
+        let escaped = match b {
+            0 => b'0', 9 => b't', 10 => b'n', 13 => b'r', 34 => 34u8, 92 => 92u8, _ => 0u8,
+        };
+        if at >= pattern.len() { return false; }
+        if escaped != 0 {
+            if p[at] != 92 { return false; }
+            at += 1;
+            if at >= pattern.len() || p[at] != escaped { return false; }
+        } else if p[at] != b { return false; }
+        at += 1;
+        i += 1;
+    }
+    at < pattern.len() && p[at] == 34
+}

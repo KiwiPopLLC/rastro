@@ -1,9 +1,19 @@
 //! Line-oriented output for structured subscribers. Each call to the writer
 //! receives a complete line, including the trailing newline.
-use crate::{Field, Fields, Level, LevelFilter, Metadata, Span, Text, Value, Visit};
+use crate::{Field, Fields, LevelFilter, Metadata, Span, Text, Value, Visit};
 use crate::subscriber::{Error, Notification, Parent};
 
+pub mod time;
+pub mod writer;
+pub use writer::MakeWriterExt;
+use time::{Timer, FormatTime};
+use core::Option::{None, Some};
+
 pub trait Writer {
+    fn write_for<const N: usize>(&mut self, _meta: &Metadata, bytes: &[u8; N], len: usize) -> Result<(), Error> {
+        self.write(bytes, len)
+    }
+
     fn write<const N: usize>(&mut self, bytes: &[u8; N], len: usize) -> Result<(), Error>;
 }
 
@@ -58,22 +68,109 @@ impl FmtSpan {
     }
 }
 
+#[derive(Copy, Drop)]
+enum Context { Empty, Live(Span, Metadata, Fields) }
+
+enum Change<W, B> { Replace(B), Map(fn(W) -> B) }
+
 #[derive(Drop)]
 pub struct Subscriber<W> {
+    standard: bool,
+    pretty: bool,
+    compact: bool,
+    ansi: bool,
     writer: W,
+    timer: core::Option<Timer>,
     json: bool,
     target: bool,
+    show_level: bool,
+    thread_ids: bool,
+    thread_names: bool,
+    file: bool,
+    line_number: bool,
+    flatten: bool,
+    current: bool,
+    list: bool,
+    contexts: [Context; 8],
+    entered: [Parent; 8],
+    depth: usize,
     spans: FmtSpan,
+    timing: bool,
+    clock: core::Option<fn() -> u64>,
+    timings: [time::Timings; 8],
     level: LevelFilter,
 }
 
 impl<W: Writer> Subscriber<W> {
     pub fn new(writer: W) -> Subscriber<W> {
-        Subscriber { writer, json: false, target: true, spans: FmtSpan::NONE, level: LevelFilter::TRACE }
+        Subscriber { standard: false, pretty: false, compact: false, ansi: false, writer, timer: None, json: false, target: true, show_level: true, thread_ids: false, thread_names: false, file: false, line_number: false,
+            flatten: false, current: false, list: false, contexts: [Context::Empty; 8], entered: [Parent::Root; 8], depth: 0,
+            timing: true, clock: None, timings: [time::Timings::new(None); 8],
+            spans: FmtSpan::NONE, level: LevelFilter::TRACE }
     }
 
-    pub fn json(mut self) -> Subscriber<W> { self.json = true; self }
-    pub fn compact(mut self) -> Subscriber<W> { self.json = false; self }
+    pub fn with_writer<B: Writer>(self, writer: B) -> Subscriber<B> where W: Drop {
+        self.replace_writer(Change::Replace(writer))
+    }
+
+    pub fn map_writer<B: Writer>(self, map: fn(W) -> B) -> Subscriber<B> where W: Drop {
+        self.replace_writer(Change::Map(map))
+    }
+
+    fn replace_writer<B: Writer>(self, change: Change<W, B>) -> Subscriber<B> where W: Drop {
+        let writer = match change {
+            Change::Replace(next) => next,
+            Change::Map(f) => f(self.writer),
+        };
+        Subscriber {
+            timing: self.timing, clock: self.clock, timings: self.timings,
+            standard: self.standard, pretty: self.pretty, compact: self.compact, ansi: self.ansi,
+            writer, timer: self.timer, json: self.json, target: self.target, show_level: self.show_level,
+            thread_ids: self.thread_ids, thread_names: self.thread_names,
+            file: self.file, line_number: self.line_number, flatten: self.flatten, current: self.current,
+            list: self.list, contexts: self.contexts, entered: self.entered, depth: self.depth, spans: self.spans, level: self.level,
+        }
+    }
+
+    pub fn with_env_filter(mut self, filter: crate::EnvFilter) -> crate::layer::Layered<crate::EnvFilter, Self> {
+        // As in tracing-subscriber, the last builder filter replaces the previous level.
+        self.level = LevelFilter::TRACE;
+        crate::layer::Layer::with_subscriber(filter, self)
+    }
+
+    pub fn with_timer(mut self, timer: Timer) -> Self { self.timer = Some(timer); self }
+    pub fn without_time(mut self) -> Self { self.timer = None; self.timing = false; self }
+    /// Supply monotonic nanoseconds for standard span close events.
+    pub fn with_span_clock(mut self, clock: fn() -> u64) -> Self { self.clock = Some(clock); self }
+    pub fn json(mut self) -> Subscriber<W> {
+        self.json = true;
+        if self.standard { self.current = true; self.list = true; }
+        self
+    }
+    pub fn with_ansi(mut self, yes: bool) -> Self { self.ansi = yes; self }
+    pub fn pretty(mut self) -> Self {
+        self.standard = true;
+        self.pretty = true;
+        self.file = true;
+        self.line_number = true;
+        self.compact = false;
+        self.json = false;
+        self
+    }
+    pub fn compact(mut self) -> Subscriber<W> {
+        self.json = false;
+        self.pretty = false;
+        self.compact = true;
+        self
+    }
+    pub fn with_file(mut self, yes: bool) -> Self { self.file = yes; self }
+    pub fn with_line_number(mut self, yes: bool) -> Self { self.line_number = yes; self }
+    pub fn with_thread_ids(mut self, yes: bool) -> Self { self.thread_ids = yes; self }
+    pub fn with_thread_names(mut self, yes: bool) -> Self { self.thread_names = yes; self }
+    pub fn with_level(mut self, yes: bool) -> Subscriber<W> { self.show_level = yes; self }
+    pub fn flatten_event(mut self, yes: bool) -> Subscriber<W> { self.flatten = yes; self }
+    pub fn with_current_span(mut self, yes: bool) -> Subscriber<W> { self.current = yes; self }
+    pub fn with_span_list(mut self, yes: bool) -> Subscriber<W> { self.list = yes; self }
     pub fn with_target(mut self, yes: bool) -> Subscriber<W> { self.target = yes; self }
     pub fn with_max_level(mut self, level: LevelFilter) -> Subscriber<W> { self.level = level; self }
     pub fn with_span_events(mut self, spans: FmtSpan) -> Subscriber<W> { self.spans = spans; self }
@@ -86,14 +183,119 @@ impl<W: Writer> crate::subscriber::Subscriber for Subscriber<W> {
     fn enabled(&self, meta: &Metadata) -> bool { self.level.enabled(meta.level) }
 
     fn record(&mut self, note: Notification) -> Result<(), Error> {
-        if !self.spans.includes(&note) { return Ok(()); }
-        let mut line = Line {
+        // Stage one slot so a failed line write leaves the live span unchanged.
+        let update = if self.standard || self.spans.0 != 0 || (self.json && (self.current || self.list)) {
+            match self.pending(&note) { Ok(v) => v, Err(e) => return Err(e) }
+        } else { (8usize, Context::Empty) };
+        if self.standard { return self.standard_record(&note, update, true); }
+        if self.spans.includes(&note) {
+            if let Err(e) = self.write_line(&note) { return Err(e); }
+        }
+        if update.0 < 8 { self.contexts[update.0] = update.1; }
+        Ok(())
+    }
+}
+
+impl<W: Writer> Subscriber<W> {
+    fn find(&self, trace: u64, id: u64) -> usize {
+        let mut i = 0usize;
+        while i < 8 {
+            if let Context::Live(s, _, _) = self.contexts[i] {
+                if s.trace_id == trace && s.span_id == id { return i; }
+            }
+            i += 1;
+        }
+        8
+    }
+
+    fn pending(&self, note: &Notification) -> Result<(usize, Context), Error> {
+        match note {
+            Notification::NewSpan(span, meta, fields) => {
+                let mut i = 0usize;
+                while i < 8 {
+                    if let Context::Empty = self.contexts[i] {
+                        return Ok((i, Context::Live(*span, *meta, *fields)));
+                    }
+                    i += 1;
+                }
+                Err(Error::Full)
+            }
+            Notification::Record(span, fields) => {
+                if !self.standard && (!self.json || !(self.current || self.list)) { return Ok((8, Context::Empty)); }
+                let i = self.find(span.trace_id, span.span_id);
+                if i == 8 { return Err(Error::InvalidSpan); }
+                if let Context::Live(s, metadata, old) = self.contexts[i] {
+                    let mut merged = old;
+                    if let Err(e) = merged.merge(fields) { return Err(e); }
+                    return Ok((i, Context::Live(s, metadata, merged)));
+                }
+                Err(Error::InvalidSpan)
+            }
+            Notification::Close(span) => Ok((self.find(span.trace_id, span.span_id), Context::Empty)),
+            _ => Ok((8, Context::Empty)),
+        }
+    }
+
+    fn scope(&self, line: &mut Line, event: &crate::subscriber::Event) {
+        // JSON "span" prefers an explicit parent. "spans" is the entered scope.
+        if self.current {
+            let parent = match event.parent { Parent::Root => event.current, p => p };
+            if let Parent::Span(s) = parent {
+                let i = self.find(s.trace_id, s.span_id);
+                if i < 8 {
+                    line.key(b"span");
+                    line.context(&self.contexts[i]);
+                }
+            }
+        }
+        if !self.list { return; }
+        let span = match event.current {
+            Parent::Span(s) => s,
+            Parent::Root => {
+                if self.standard {
+                    if let Parent::Span(_) = event.parent { line.key(b"spans"); line.raw(b"[]"); }
+                }
+                return;
+            }
+        };
+        let mut path = [0usize; 8];
+        let mut n = 0usize;
+        let mut id = span.span_id;
+        while id != 0 && n < 8 {
+            let i = self.find(span.trace_id, id);
+            if i == 8 { break; }
+            path[n] = i;
+            n += 1;
+            if let Context::Live(s, _, _) = self.contexts[i] { id = s.parent_id; }
+        }
+        if n > 0 {
+            line.key(b"spans");
+            line.byte(b'[');
+            while n > 0 {
+                n -= 1;
+                line.context(&self.contexts[path[n]]);
+                if n > 0 { line.byte(b','); }
+            }
+            line.byte(b']');
+        }
+    }
+
+    fn write_line(&mut self, note: &Notification) -> Result<(), Error> {
+        self.render_line(note, false)
+    }
+
+    fn render_line(&mut self, note: &Notification, timed: bool) -> Result<(), Error> {
+        let stamp = match &self.timer {
+            Some(timer) => match timer.format_time() { Ok(t) => Some(t), Err(e) => return Err(e) },
+            None => None,
+        };
+        let mut line = Line { durations: false, stamp, standard: self.standard, pretty: self.pretty, ansi: self.ansi && !self.json,
             storage: Buffer::<8192>::new(), full: false, json: self.json, first: true,
         };
-        match &note {
+        match note {
             Notification::NewSpan(span, meta, fields) => {
                 line.begin(b"new");
-                line.metadata(meta, self.target);
+                line.metadata(meta, self.target, self.show_level, self.file, self.line_number);
                 line.span(span);
                 line.fields(fields);
             },
@@ -112,27 +314,51 @@ impl<W: Writer> crate::subscriber::Subscriber for Subscriber<W> {
             Notification::Exit(span) => { line.begin(b"exit"); line.span(span); },
             Notification::Close(span) => { line.begin(b"close"); line.span(span); },
             Notification::Event(event) => {
-                line.begin(b"event");
-                line.metadata(&event.metadata, self.target);
-                if let Parent::Span(span) = &event.parent { line.span(span); }
-                line.fields(&event.fields);
+                if self.standard {
+                    self.standard_event(&mut line, event, timed);
+                } else {
+                    line.begin(b"event");
+                    line.metadata(&event.metadata, self.target, self.show_level, self.file, self.line_number);
+                    if let Parent::Span(span) = &event.parent { line.span(span); }
+                    if self.json && self.flatten {
+                        line.first = false;
+                        event.fields.visit(&mut line);
+                    } else { line.fields(&event.fields); }
+                    if self.json && (self.current || self.list) {
+                        self.scope(&mut line, event);
+                    }
+                }
             },
         }
+        if !self.standard { self.thread_fields(&mut line); }
         if self.json { line.byte(b'}'); }
         line.byte(b'\n');
         if line.full { return Err(Error::Full); }
-        self.writer.write(line.storage.bytes(), line.storage.len())
+        let meta = match note {
+            Notification::Event(event) => event.metadata,
+            Notification::NewSpan(_, metadata, _) => *metadata,
+            Notification::Record(span, _) | Notification::FollowsFrom(span, _)
+            | Notification::Enter(span) | Notification::Exit(span) | Notification::Close(span) => {
+                let i = self.find(span.trace_id, span.span_id);
+                if i == 8 { return Err(Error::InvalidSpan); }
+                match self.contexts[i] {
+                    Context::Live(_, metadata, _) => metadata,
+                    _ => return Err(Error::InvalidSpan),
+                }
+            }
+        };
+        self.writer.write_for(&meta, line.storage.bytes(), line.storage.len())
     }
 }
 
 // Six fields with 48-byte names and values plus metadata fit even when
 // every input byte is escaped to six ASCII bytes.
 #[derive(Drop)]
-struct Line { storage: Buffer<8192>, full: bool, json: bool, first: bool }
+struct Line { durations: bool, standard: bool, pretty: bool, ansi: bool, stamp: core::Option<Text>, storage: Buffer<8192>, full: bool, json: bool, first: bool }
 
 // Return the width of one well-formed non-ASCII scalar, or zero at an
 // invalid byte. Reject overlong sequences, surrogates and values above U+10FFFF.
-fn utf8_width(text: &Text, i: usize) -> usize {
+pub(crate) fn utf8_width(text: &Text, i: usize) -> usize {
     if i >= text.len() { return 0; }
     let bytes = text.bytes();
     let first = bytes[i];
@@ -168,6 +394,28 @@ impl Line {
         self.byte(b'0' + (value % 10) as u8);
     }
 
+    fn wide(&mut self, magnitude: u128, negative: bool) {
+        if self.json { self.byte(b'"'); }
+        let text = Text::wide(magnitude, negative);
+        if let Err(_) = self.storage.write(text.bytes(), text.len()) { self.full = true; }
+        if self.json { self.byte(b'"'); }
+    }
+
+    fn hex_bytes(&mut self, bytes: &Text) {
+        if self.json { self.byte(b'"'); }
+        self.byte(b'[');
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if i != 0 { self.byte(b' '); }
+            let b = bytes.bytes()[i] as usize;
+            self.byte(b"0123456789abcdef"[b / 16]);
+            self.byte(b"0123456789abcdef"[b % 16]);
+            i += 1;
+        }
+        self.byte(b']');
+        if self.json { self.byte(b'"'); }
+    }
+
     fn signed(&mut self, value: isize) {
         if value < 0 {
             self.byte(b'-');
@@ -183,6 +431,9 @@ impl Line {
             if b == b'"' || b == b'\\' {
                 self.byte(b'\\');
                 self.byte(b);
+            } else if self.standard && self.json && (b == 8 || b == 9 || b == 10 || b == 12 || b == 13) {
+                self.byte(92);
+                self.byte(match b { 8 => b'b', 9 => b't', 10 => b'n', 12 => b'f', _ => b'r' });
             } else if b < 32 || b > 126 {
                 let width = utf8_width(value, i);
                 if width > 0 {
@@ -200,13 +451,23 @@ impl Line {
     }
 
     fn begin<const N: usize>(&mut self, kind: &[u8; N]) {
-        if self.json { self.raw(b"{\"kind\":\""); }
+        if self.json { self.byte(b'{'); }
+        if let Some(stamp) = &self.stamp {
+            let value = *stamp;
+            if self.json { self.raw(b"\"timestamp\":"); } else { self.raw(b"timestamp="); }
+            self.quoted(&value);
+            self.byte(if self.json { b',' } else { b' ' });
+        }
+        if self.json { self.raw(b"\"kind\":\""); }
         self.raw(kind);
         if self.json { self.byte(b'"'); }
     }
 
     fn key<const N: usize>(&mut self, name: &[u8; N]) {
-        if self.json { self.raw(b",\""); } else { self.byte(b' '); }
+        if self.json {
+            if self.storage.len != 1 { self.byte(b','); }
+            self.byte(b'"');
+        } else { self.byte(b' '); }
         self.raw(name);
         if self.json { self.raw(b"\":"); } else { self.byte(b'='); }
     }
@@ -222,22 +483,42 @@ impl Line {
         self.number(b"parent_id", span.parent_id);
     }
 
-    fn metadata(&mut self, meta: &Metadata, target: bool) {
+    fn context(&mut self, ctx: &Context) {
+        if let Context::Live(_, meta, fields) = ctx {
+            self.byte(b'{');
+            self.first = true;
+            if self.standard { self.span_fields(fields); } else { fields.visit(self); }
+            if !self.first { self.byte(b','); }
+            self.raw(b"\"name\":");
+            self.quoted(&meta.name);
+            self.byte(b'}');
+        }
+    }
+
+    fn level(&mut self, meta: &Metadata) {
         self.key(b"level");
         if self.json { self.byte(b'"'); }
-        if meta.level.equals(Level::ERROR) { self.raw(b"ERROR"); }
-        else if meta.level.equals(Level::WARN) { self.raw(b"WARN"); }
-        else if meta.level.equals(Level::INFO) { self.raw(b"INFO"); }
-        else if meta.level.equals(Level::DEBUG) { self.raw(b"DEBUG"); }
-        else { self.raw(b"TRACE"); }
+        let name = meta.level().as_str();
+        let mut i = 0usize;
+        while i < name.len() { self.byte(name.as_bytes()[i]); i += 1; }
         if self.json { self.byte(b'"'); }
+    }
+
+    fn metadata(&mut self, meta: &Metadata, target: bool, show_level: bool, file: bool, line_number: bool) {
+        if show_level { self.level(meta); }
         if target { self.key(b"target"); self.quoted(&meta.target); }
         self.key(b"name");
         self.quoted(&meta.name);
+        if file {
+            if let Some(path) = meta.file() { self.key(b"filename"); self.quoted(path); }
+        }
+        if line_number {
+            if let Some(n) = meta.line() { self.number(b"line_number", n as u64); }
+        }
     }
 
     fn fields(&mut self, fields: &Fields) {
-        if self.json { self.raw(b",\"fields\":{"); }
+        if self.json { self.key(b"fields"); self.byte(b'{'); }
         fields.visit(self);
         if self.json { self.byte(b'}'); }
     }
@@ -245,17 +526,44 @@ impl Line {
 
 impl Visit for Line {
     fn record(&mut self, field: &Field) {
+        if let Value::Empty = field.value { return; }
+        if self.standard && !self.json {
+            self.standard_field(field);
+            return;
+        }
         if self.json {
             if !self.first { self.byte(b','); }
         } else { self.byte(b' '); }
         self.first = false;
         self.quoted(&field.name);
         if self.json { self.byte(b':'); } else { self.byte(b'='); }
-        match &field.value {
+        self.value(&field.value);
+    }
+}
+
+impl Line {
+    fn value(&mut self, value: &Value) {
+        match value {
+            Value::Empty => {},
             Value::Bool(v) => if *v { self.raw(b"true"); } else { self.raw(b"false"); },
             Value::U64(v) => self.unsigned(*v),
             Value::Signed(v) => self.signed(*v),
+            Value::F64(v) => match crate::float::format(*v, self.json) {
+                Ok(t) => {
+                    let mut i = 0usize;
+                    while i < t.len() { self.byte(t.bytes()[i]); i += 1; }
+                }
+                Err(_) => self.full = true,
+            },
+            Value::U128(v) => self.wide(*v, false),
+            Value::I128(v) => if *v < 0 { self.wide((-(*v + 1)) as u128 + 1, true); }
+                else { self.wide(*v as u128, false); },
+            Value::Bytes(v) => self.hex_bytes(v),
+            Value::Debug(t) => if self.json { self.quoted(t); } else { self.plain(t); },
             Value::Text(t) => self.quoted(t),
         }
     }
 }
+
+mod standard;
+pub use standard::{Stdout, fmt, layer, try_init, init};

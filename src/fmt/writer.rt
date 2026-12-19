@@ -1,0 +1,101 @@
+//! Metadata routing for complete lines. The outermost filter decides
+//! whether an alternative writer is selected, before either write runs.
+pub use super::Writer;
+use crate::{Level, LevelFilter, Metadata};
+use crate::subscriber::Error;
+
+#[derive(Drop)]
+enum Rule { Max(Level), Min(Level), Predicate(fn(&Metadata) -> bool) }
+
+#[derive(Drop)]
+pub struct WithFilter<W> { writer: W, rule: Rule }
+pub type WithMaxLevel<W> = WithFilter<W>;
+pub type WithMinLevel<W> = WithFilter<W>;
+
+#[derive(Drop)]
+pub struct Tee<A, B> { pub a: A, pub b: B }
+
+#[derive(Drop)]
+pub struct OrElse<A, B> { pub inner: A, pub fallback: B }
+
+pub trait MakeWriterExt: Writer {
+    fn with_max_level(self, level: Level) -> WithMaxLevel<Self> {
+        WithFilter { writer: self, rule: Rule::Max(level) }
+    }
+    fn with_min_level(self, level: Level) -> WithMinLevel<Self> {
+        WithFilter { writer: self, rule: Rule::Min(level) }
+    }
+    fn with_filter(self, predicate: fn(&Metadata) -> bool) -> WithFilter<Self> {
+        WithFilter { writer: self, rule: Rule::Predicate(predicate) }
+    }
+    fn and<B: Writer>(self, other: B) -> Tee<Self, B> { Tee::new(self, other) }
+}
+
+impl<W: Writer> MakeWriterExt for W {}
+
+impl<W: Writer> WithFilter<W> {
+    pub fn inner(&self) -> &W { &self.writer }
+    pub fn inner_mut(&mut self) -> &mut W { &mut self.writer }
+    pub fn into_inner(self) -> W { self.writer }
+
+    pub fn or_else<B: Writer>(self, other: B) -> OrElse<Self, B> {
+        OrElse { inner: self, fallback: other }
+    }
+
+    fn accepts(&self, meta: &Metadata) -> bool {
+        match &self.rule {
+            Rule::Max(level) => LevelFilter::from_level(*level).enabled(meta.level),
+            Rule::Min(level) => LevelFilter::from_level(meta.level).enabled(*level),
+            Rule::Predicate(f) => (*f)(meta),
+        }
+    }
+
+    // Without metadata tracing assumes level filters are disabled, but
+    // passes through a predicate filter without calling its predicate.
+    fn plain(&self) -> bool {
+        match &self.rule { Rule::Predicate(_) => true, _ => false }
+    }
+}
+
+impl<W: Writer> Writer for WithFilter<W> {
+    fn write<const N: usize>(&mut self, bytes: &[u8; N], len: usize) -> Result<(), Error> {
+        if self.plain() { self.writer.write(bytes, len) } else { Ok(()) }
+    }
+
+    fn write_for<const N: usize>(&mut self, meta: &Metadata, bytes: &[u8; N], len: usize) -> Result<(), Error> {
+        if self.accepts(meta) { self.writer.write_for(meta, bytes, len) } else { Ok(()) }
+    }
+}
+
+impl<A: Writer, B: Writer> Writer for OrElse<WithFilter<A>, B> {
+    fn write<const N: usize>(&mut self, bytes: &[u8; N], len: usize) -> Result<(), Error> {
+        if self.inner.plain() { self.inner.writer.write(bytes, len) }
+        else { self.fallback.write(bytes, len) }
+    }
+
+    fn write_for<const N: usize>(&mut self, meta: &Metadata, bytes: &[u8; N], len: usize) -> Result<(), Error> {
+        if self.inner.accepts(meta) { self.inner.writer.write_for(meta, bytes, len) }
+        else { self.fallback.write_for(meta, bytes, len) }
+    }
+}
+
+impl<A, B> Tee<A, B> {
+    pub fn new(a: A, b: B) -> Self { Tee { a, b } }
+}
+
+// Always attempt both destinations, even if the first one failed.
+fn combine(a: Result<(), Error>, b: Result<(), Error>) -> Result<(), Error> {
+    match a { Err(e) => Err(e), Ok(()) => b }
+}
+
+impl<A: Writer, B: Writer> Writer for Tee<A, B> {
+    fn write<const N: usize>(&mut self, bytes: &[u8; N], len: usize) -> Result<(), Error> {
+        let first = self.a.write(bytes, len);
+        combine(first, self.b.write(bytes, len))
+    }
+
+    fn write_for<const N: usize>(&mut self, meta: &Metadata, bytes: &[u8; N], len: usize) -> Result<(), Error> {
+        let first = self.a.write_for(meta, bytes, len);
+        combine(first, self.b.write_for(meta, bytes, len))
+    }
+}

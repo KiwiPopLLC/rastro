@@ -1,5 +1,8 @@
 //! Owned values let a subscriber retain a record after the emitting task exits.
 use crate::subscriber::Error;
+mod format;
+pub use format::FormatStyle;
+use format::Format;
 
 #[derive(Copy, Drop)]
 pub struct Text {
@@ -8,6 +11,27 @@ pub struct Text {
 }
 
 impl Text {
+    // An optional sign and at most 39 decimal digits fit in a Text.
+    pub(crate) fn wide(magnitude: u128, negative: bool) -> Text {
+        let mut text = Text { bytes: [0u8; 48], len: 0 };
+        if negative { text.bytes[0] = b'-'; text.len = 1; }
+        let mut digits = [0u8; 39];
+        let mut n = magnitude;
+        let mut i = 0usize;
+        loop {
+            digits[i] = b'0' + (n % 10) as u8;
+            i += 1;
+            n = n / 10;
+            if n == 0 { break; }
+        }
+        while i > 0 {
+            i -= 1;
+            text.bytes[text.len] = digits[i];
+            text.len += 1;
+        }
+        text
+    }
+
     pub fn new<const N: usize>(value: &[u8; N]) -> Result<Text, Error> {
         Text::from_prefix(value, N)
     }
@@ -44,14 +68,33 @@ impl Text {
     }
 }
 
+pub use self::Value::Empty;
+
 #[derive(Copy, Drop)]
-pub enum Value { U64(u64), Signed(isize), Bool(bool), Text(Text) }
+pub enum Value {
+    Empty,
+    U64(u64), Signed(isize), Bool(bool), Text(Text),
+    F64(f64), U128(u128), I128(i128), Bytes(Text), Debug(Text),
+}
 
 #[derive(Copy, Drop)]
 pub struct Field { pub name: Text, pub value: Value }
 
+impl Value {
+    pub fn from_f32(value: f32) -> Self { Value::F64(value as f64) }
+}
+
 pub trait Visit {
     fn record(&mut self, field: &Field);
+    fn record_bool(&mut self, field: &Field, value: bool) { self.record(field); }
+    fn record_i64(&mut self, field: &Field, value: i64) { self.record(field); }
+    fn record_u64(&mut self, field: &Field, value: u64) { self.record(field); }
+    fn record_f64(&mut self, field: &Field, value: f64) { self.record(field); }
+    fn record_i128(&mut self, field: &Field, value: i128) { self.record(field); }
+    fn record_u128(&mut self, field: &Field, value: u128) { self.record(field); }
+    fn record_bytes(&mut self, field: &Field, value: &Text) { self.record(field); }
+    fn record_debug(&mut self, field: &Field, value: &Text) { self.record(field); }
+    fn record_str(&mut self, field: &Field, value: &Text) { self.record(field); }
 }
 
 #[derive(Copy, Drop)]
@@ -71,13 +114,40 @@ impl Fields {
     }
 
     /// Replace in place to preserve first-insertion order, even when full.
+    pub fn declare<const N: usize>(&mut self, key: &[u8; N]) -> Result<(), Error> {
+        self.record(key, Value::Empty)
+    }
+
+    pub fn has_field<const N: usize>(&self, key: &[u8; N]) -> bool {
+        match self.field(key) { core::Option::Some(_) => true, _ => false }
+    }
+
     pub fn record<const N: usize>(&mut self, key: &[u8; N], value: Value) -> Result<(), Error> {
         if N == 0 { return Err(Error::EmptyName); }
         let name = match Text::new(key) { Ok(n) => n, Err(e) => return Err(e) };
+        self.put(name, value)
+    }
+
+    pub(crate) fn merge(&mut self, other: &Fields) -> Result<(), Error> {
+        let mut i = 0usize;
+        while i < other.len {
+            if let Slot::Set(f) = other.slots[i] {
+                if let Err(e) = self.put(f.name, f.value) { return Err(e); }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, name: Text, value: Value) -> Result<(), Error> {
         let mut i = 0usize;
         while i < self.len {
             if let Slot::Set(f) = &self.slots[i] {
-                if f.name.is(key) { break; }
+                if f.name.equals(&name) {
+                    // Empty declares a name but never erases a recorded value.
+                    if let Value::Empty = value { return Ok(()); }
+                    break;
+                }
             }
             i += 1;
         }
@@ -98,11 +168,594 @@ impl Fields {
         Err(Error::Missing)
     }
 
+    pub(crate) fn lookup(&self, name: &Text) -> core::Option<&Value> {
+        let mut i = 0usize;
+        while i < self.len {
+            if let Slot::Set(f) = &self.slots[i] {
+                if f.name.equals(name) { return core::Option::Some(&f.value); }
+            }
+            i += 1;
+        }
+        core::Option::None
+    }
+
     pub fn visit<V: Visit>(&self, visitor: &mut V) {
         let mut i = 0usize;
         while i < self.len {
-            if let Slot::Set(f) = &self.slots[i] { visitor.record(f); }
+            if let Slot::Set(f) = &self.slots[i] {
+                match f.value {
+                    Value::Empty => {},
+                    Value::Bool(v) => visitor.record_bool(f, v),
+                    Value::Signed(v) => visitor.record_i64(f, v as i64),
+                    Value::U64(v) => visitor.record_u64(f, v),
+                    Value::U128(v) => visitor.record_u128(f, v),
+                    Value::F64(v) => visitor.record_f64(f, v),
+                    Value::I128(v) => visitor.record_i128(f, v),
+                    Value::Bytes(v) => visitor.record_bytes(f, &v),
+                    Value::Debug(v) => visitor.record_debug(f, &v),
+                    Value::Text(v) => visitor.record_str(f, &v),
+                }
+            }
             i += 1;
         }
     }
+}
+
+impl Field {
+    pub fn name(&self) -> &Text { &self.name }
+}
+
+impl Fields {
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+
+    pub fn iter(&self) -> Iter<'_> { Iter { fields: self, front: 0, back: self.len } }
+
+    pub fn field<const N: usize>(&self, key: &[u8; N]) -> core::Option<&Field> {
+        let mut it = self.iter();
+        while let core::Option::Some(f) = it.next() {
+            if f.name().is(key) { return core::Option::Some(f); }
+        }
+        core::Option::None
+    }
+}
+
+/// Recorded fields in insertion order. Replacements retain their position.
+#[derive(Drop)]
+pub struct Iter<'a> { fields: &'a Fields, front: usize, back: usize }
+
+impl<'a> Iter<'a> {
+    pub fn len(&self) -> usize { self.back - self.front }
+    pub fn next(&mut self) -> core::Option<&'a Field> {
+        if self.front == self.back { return core::Option::None; }
+        let i = self.front;
+        self.front += 1;
+        match &self.fields.slots[i] {
+            Slot::Set(f) => core::Option::Some(f), Slot::Empty => core::Option::None,
+        }
+    }
+    pub fn next_back(&mut self) -> core::Option<&'a Field> {
+        if self.front == self.back { return core::Option::None; }
+        self.back -= 1;
+        match &self.fields.slots[self.back] {
+            Slot::Set(f) => core::Option::Some(f), Slot::Empty => core::Option::None,
+        }
+    }
+}
+
+/// A span's declared names stay fixed even when the recorded values change.
+#[derive(Copy, Drop)]
+pub struct FieldSet { names: [Text; 6], len: usize }
+
+impl FieldSet {
+    pub(crate) fn new(fields: &Fields) -> Self {
+        let mut out = FieldSet { names: [Text { bytes: [0u8; 48], len: 0 }; 6], len: 0 };
+        let mut it = fields.iter();
+        while let core::Option::Some(f) = it.next() {
+            out.names[out.len] = f.name;
+            out.len += 1;
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn field<const N: usize>(&self, key: &[u8; N]) -> core::Option<DeclaredField> {
+        let mut i = 0usize;
+        while i < self.len {
+            let name = self.names[i];
+            if name.is(key) { return core::Option::Some(DeclaredField { name, index: i }); }
+            i += 1;
+        }
+        core::Option::None
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct DeclaredField { name: Text, index: usize }
+
+impl DeclaredField {
+    pub fn name(&self) -> &Text { &self.name }
+    pub fn index(&self) -> usize { self.index }
+}
+
+impl Text {
+    pub fn from_str(value: &str) -> Result<Self, Error> {
+        if value.len() > 48 { return Err(Error::TextTooLong); }
+        let mut bytes = [0u8; 48];
+        let mut i = 0usize;
+        while i < value.len() { bytes[i] = value.as_bytes()[i]; i += 1; }
+        Ok(Text { bytes, len: i })
+    }
+
+    // Use a stable, short label when the full generated name cannot fit.
+    pub(crate) fn site(label: &str, file: &str, line: u32) -> Result<Self, Error> {
+        let mut name = match Self::from_str(label) { Ok(v) => v, Err(e) => return Err(e) };
+        let digits = Self::wide(line as u128, false);
+        if file.len() > 48 || name.len + 2 + file.len() + digits.len > 48 { return Ok(name); }
+        name.bytes[name.len] = b' ';
+        name.len += 1;
+        let mut i = 0usize;
+        while i < file.len() {
+            name.bytes[name.len] = file.as_bytes()[i];
+            name.len += 1;
+            i += 1;
+        }
+        name.bytes[name.len] = b':';
+        name.len += 1;
+        i = 0;
+        while i < digits.len {
+            name.bytes[name.len] = digits.bytes[i];
+            name.len += 1;
+            i += 1;
+        }
+        Ok(name)
+    }
+}
+
+/// Convert a typed macro argument into the same owned representation
+/// retained by Fields::record. Custom conversions can reject a value.
+pub trait FieldValue {
+    fn field_value(&self) -> Result<Value, Error>;
+    fn format_style(&self) -> FormatStyle { FormatStyle::Text }
+
+    fn formatted(&self, debug: bool) -> Result<Text, Error> {
+        match self.field_value() {
+            Ok(value) => render(&value, debug),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl FieldValue for Value {
+    fn format_style(&self) -> FormatStyle {
+        match self {
+            Value::Bool(_) => FormatStyle::Boolean, Value::Bytes(_) => FormatStyle::Bytes,
+            Value::F64(_) => FormatStyle::Float,
+            Value::U64(_) | Value::U128(_) | Value::Signed(_) | Value::I128(_) => FormatStyle::Integer,
+            _ => FormatStyle::Text,
+        }
+    }
+    fn field_value(&self) -> Result<Value, Error> { Ok(*self) }
+}
+impl FieldValue for Text {
+    fn field_value(&self) -> Result<Value, Error> { Ok(Value::Text(*self)) }
+}
+impl<'a> FieldValue for &'a str {
+    fn field_value(&self) -> Result<Value, Error> {
+        match Text::from_str(*self) { Ok(v) => Ok(Value::Text(v)), Err(e) => Err(e) }
+    }
+}
+impl<'a, const N: usize> FieldValue for &'a [u8; N] {
+    fn format_style(&self) -> FormatStyle { FormatStyle::Bytes }
+    fn field_value(&self) -> Result<Value, Error> {
+        match Text::new(*self) { Ok(v) => Ok(Value::Bytes(v)), Err(e) => Err(e) }
+    }
+}
+impl FieldValue for bool {
+    fn format_style(&self) -> FormatStyle { FormatStyle::Boolean }
+    fn field_value(&self) -> Result<Value, Error> { Ok(Value::Bool(*self)) }
+}
+
+macro_rules! numbers {
+    ($variant:ident, $out:ty, $($ty:ty),+) => {
+        $(impl FieldValue for $ty {
+            fn format_style(&self) -> FormatStyle { FormatStyle::Integer }
+            fn field_value(&self) -> Result<Value, Error> { Ok(Value::$variant(*self as $out)) }
+        })+
+    };
+}
+numbers!(U64, u64, u8, u16, u32, u64, usize);
+numbers!(Signed, isize, i8, i16, i32, i64, isize);
+numbers!(I128, i128, i128);
+numbers!(U128, u128, u128);
+impl FieldValue for f64 {
+    fn format_style(&self) -> FormatStyle { FormatStyle::Float }
+    fn field_value(&self) -> Result<Value, Error> { Ok(Value::F64(*self)) }
+}
+impl FieldValue for f32 {
+    fn format_style(&self) -> FormatStyle { FormatStyle::Float }
+    fn field_value(&self) -> Result<Value, Error> { Ok(Value::from_f32(*self)) }
+    fn formatted(&self, debug: bool) -> Result<Text, Error> { crate::float::modified(*self as f64, true, debug) }
+}
+
+impl Fields {
+    pub fn record_value<T: FieldValue>(&mut self, key: &str, value: &T) -> Result<(), Error> {
+        if key.len() == 0 { return Err(Error::EmptyName); }
+        let name = match Text::from_str(key) { Ok(v) => v, Err(e) => return Err(e) };
+        match value.field_value() { Ok(v) => self.put(name, v), Err(e) => Err(e) }
+    }
+}
+
+/// Names and targets accept ordinary string literals and the original
+/// byte-array spelling. Both are copied into the metadata record.
+pub trait MetadataText {
+    fn metadata_text(self) -> Result<Text, Error>;
+}
+impl<'a> MetadataText for &'a str {
+    fn metadata_text(self) -> Result<Text, Error> { Text::from_str(self) }
+}
+impl<'a, const N: usize> MetadataText for &'a [u8; N] {
+    fn metadata_text(self) -> Result<Text, Error> { Text::new(self) }
+}
+impl Text {
+    pub fn from_name<T: MetadataText>(value: T) -> Result<Text, Error> { value.metadata_text() }
+}
+
+/// These adapters record the rendered text through Visit::record_debug.
+/// Keep the value until recording so construction itself cannot fail.
+#[derive(Drop)]
+pub struct DebugValue<T> { value: T }
+#[derive(Drop)]
+pub struct DisplayValue<T> { value: T }
+
+pub fn debug<T: FieldValue>(value: T) -> DebugValue<T> { DebugValue { value } }
+pub fn display<T: FieldValue>(value: T) -> DisplayValue<T> { DisplayValue { value } }
+
+impl<T: FieldValue> FieldValue for DebugValue<T> {
+    fn field_value(&self) -> Result<Value, Error> { formatted(&self.value, true) }
+}
+impl<T: FieldValue> FieldValue for DisplayValue<T> {
+    fn field_value(&self) -> Result<Value, Error> { formatted(&self.value, false) }
+}
+
+fn formatted<T: FieldValue>(value: &T, debug: bool) -> Result<Value, Error> {
+    match value.formatted(debug) { Ok(t) => Ok(Value::Debug(t)), Err(e) => Err(e) }
+}
+
+impl Fields {
+    /// A trailing event message is visited before its structured fields.
+    pub fn with_message(&self, message: &str) -> Result<Fields, Error> {
+        let mut fields = Fields::new();
+        if let Err(e) = fields.record_value("message", &message) { return Err(e); }
+        match fields.merge(self) { Ok(()) => Ok(fields), Err(e) => Err(e) }
+    }
+
+    /// Process escaped braces in a format literal with no arguments.
+    pub fn with_literal(&self, message: &str) -> Result<Fields, Error> {
+        let mut fields = Fields::new();
+        let mut pattern = Message::new(message);
+        match pattern.literal() { Ok(false) => {}, Ok(true) => return Err(Error::Missing), Err(e) => return Err(e) }
+        if let Err(e) = fields.record(b"message", Value::Text(pattern.text)) { return Err(e); }
+        match fields.merge(self) { Ok(()) => Ok(fields), Err(e) => Err(e) }
+    }
+
+    pub fn record_formatted<T: FieldValue>(&mut self, key: &str, value: &T, debug: bool)
+        -> Result<(), Error> {
+        match formatted(value, debug) {
+            Ok(v) => self.record_value(key, &v),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Text {
+    // tracing-subscriber's literal Debug matcher accepts a prefix.
+    pub(crate) fn matches_prefix(&self, pattern: &Text) -> bool {
+        if self.len > pattern.len { return false; }
+        let mut i = 0usize;
+        while i < self.len {
+            if self.bytes[i] != pattern.bytes[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    fn append(&mut self, b: u8) {
+        if self.len < 48 { self.bytes[self.len] = b; }
+        if self.len < 49 { self.len += 1; }
+    }
+
+    fn debug_text(&self, bytes: bool) -> Result<Text, Error> {
+        let mut out = Text { bytes: [0u8; 48], len: 0 };
+        out.append(if bytes { b'[' } else { 34u8 });
+        let mut i = 0usize;
+        while i < self.len {
+            let b = self.bytes[i];
+            if bytes {
+                if i != 0 { out.append(b','); out.append(b' '); }
+                let digits = Text::wide(b as u128, false);
+                let mut j = 0usize;
+                while j < digits.len { out.append(digits.bytes[j]); j += 1; }
+            } else {
+                let escaped = match b {
+                    0 => b'0', 9 => b't', 10 => b'n', 13 => b'r', 34 => 34u8, 92 => 92u8, _ => 0u8,
+                };
+                if escaped != 0 { out.append(92); out.append(escaped); }
+                else if b < 32 || b == 127 {
+                    out.append(92); out.append(b'u'); out.append(b'{');
+                    let hex = b"0123456789abcdef";
+                    if b >= 16 { out.append(hex[(b >> 4) as usize]); }
+                    out.append(hex[(b & 15) as usize]); out.append(b'}');
+                } else { out.append(b); }
+            }
+            i += 1;
+        }
+        out.append(if bytes { b']' } else { 34u8 });
+        if out.len > 48 { Err(Error::TextTooLong) } else { Ok(out) }
+    }
+}
+
+fn render(value: &Value, debug: bool) -> Result<Text, Error> {
+    match value {
+        Value::Empty => Err(Error::Missing),
+        Value::Debug(t) => Ok(*t),
+        Value::Text(t) => if debug { t.debug_text(false) } else { Ok(*t) },
+        Value::Bytes(t) => t.debug_text(true),
+        Value::Bool(b) => if *b { Text::new(b"true") } else { Text::new(b"false") },
+        Value::U64(n) => Ok(Text::wide(*n as u128, false)),
+        Value::U128(n) => Ok(Text::wide(*n, false)),
+        Value::Signed(n) => signed_text(*n as i128),
+        Value::I128(n) => signed_text(*n),
+        Value::F64(f) => crate::float::modified(*f, false, debug),
+    }
+}
+
+fn signed_text(n: i128) -> Result<Text, Error> {
+    if n < 0 { Ok(Text::wide((-(n + 1)) as u128 + 1, true)) }
+    else { Ok(Text::wide(n as u128, false)) }
+}
+
+#[derive(Copy, Drop)]
+struct Placeholder {
+    index: usize,
+    name_at: usize,
+    name_len: usize,
+    offset: usize,
+    format: Format,
+    filled: bool,
+}
+
+/// Formatting for tracing's trailing message. The output uses
+/// the same bound as an ordinary field and never exposes a partial value.
+#[derive(Drop)]
+pub struct Message<'a> {
+    pattern: &'a str,
+    at: usize,
+    text: Text,
+    slots: [Placeholder; 48],
+    count: usize,
+    next_arg: usize,
+    named: bool,
+    failed: bool,
+}
+
+impl<'a> Message<'a> {
+    pub fn new(pattern: &'a str) -> Self {
+        let empty = Placeholder { index: 0, name_at: 0, name_len: 0, offset: 0, format: Format::new(), filled: false };
+        Message { pattern, at: 0, text: Text { bytes: [0u8; 48], len: 0 },
+            slots: [empty; 48], count: 0, next_arg: 0, named: false, failed: false }
+    }
+
+    // true means a placeholder follows. Leave the cursor after its opening brace.
+    fn literal(&mut self) -> Result<bool, Error> {
+        let input = self.pattern.as_bytes();
+        while self.at < self.pattern.len() {
+            let b = input[self.at];
+            self.at += 1;
+            if b == b'{' || b == b'}' {
+                if self.at < self.pattern.len() && input[self.at] == b { self.at += 1; }
+                else if b == b'{' { return Ok(true); }
+                else { return Err(Error::Rejected); }
+            }
+            if self.text.len == 48 { return Err(Error::TextTooLong); }
+            self.text.append(b);
+        }
+        Ok(false)
+    }
+
+    // Copy literal bytes once. Each slot records a byte boundary in the
+    // output. Explicit argument positions leave the implicit cursor alone.
+    fn parse(&mut self) -> Result<(), Error> {
+        let input = self.pattern.as_bytes();
+        let len = self.pattern.len();
+        let mut implicit = 0usize;
+        loop {
+            match self.literal() { Ok(true) => {}, Ok(false) => return Ok(()), Err(e) => return Err(e) }
+            if self.count == 48 { return Err(Error::Full); }
+            if self.at == len { return Err(Error::Rejected); }
+            let start = self.at;
+            let mut index = 0usize;
+            let mut name_len = 0usize;
+            if input[start] >= b'0' && input[start] <= b'9' {
+                while self.at < len && input[self.at] >= b'0' && input[self.at] <= b'9' {
+                    index = index * 10 + (input[self.at] - b'0') as usize;
+                    if index >= 48 { return Err(Error::Missing); }
+                    self.at += 1;
+                }
+            } else if input[start] == b'}' || input[start] == b':' {
+                index = implicit;
+                implicit += 1;
+            } else {
+                while self.at < len {
+                    let b = input[self.at];
+                    if !(b == b'_' || (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+                        || (b >= b'0' && b <= b'9')) { break; }
+                    self.at += 1;
+                }
+                name_len = self.at - start;
+                if name_len == 0 { return Err(Error::Rejected); }
+            }
+            let mut format = Format::new();
+            if self.at < len && input[self.at] == b':' {
+                self.at += 1;
+                if let Err(e) = format.parse(self.pattern, &mut self.at) { return Err(e); }
+            }
+            if self.at == len || input[self.at] != b'}' { return Err(Error::Rejected); }
+            self.at += 1;
+            self.slots[self.count] = Placeholder { index, name_at: start, name_len, offset: self.text.len,
+                format, filled: false };
+            self.count += 1;
+        }
+    }
+
+    fn matches(&self, slot: &Placeholder, name: &str) -> bool {
+        if slot.name_len != name.len() { return false; }
+        if slot.name_len == 0 { return slot.index == self.next_arg; }
+        let mut i = 0usize;
+        while i < slot.name_len {
+            if self.pattern.as_bytes()[slot.name_at + i] != name.as_bytes()[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    fn place<T: FieldValue>(&mut self, name: &str, arg: &T) -> Result<(), Error> {
+        // A failing repeated argument can already have moved a suffix.
+        // Never reuse those offsets or publish a partially filled message.
+        if self.failed { return Err(Error::Rejected); }
+        self.failed = true;
+        if self.at == 0 {
+            if let Err(e) = self.parse() { return Err(e); }
+        }
+        let mut found = false;
+        let mut i = 0usize;
+        let mut shift = 0usize;
+        while i < self.count {
+            self.slots[i].offset += shift;
+            let slot = self.slots[i];
+            if self.matches(&slot, name) {
+                if slot.filled { return Err(Error::Duplicate); }
+                let part = match slot.format.render(arg) { Ok(t) => t, Err(e) => return Err(e) };
+                if part.len > 48 - self.text.len { return Err(Error::TextTooLong); }
+                // Move the suffix backwards to handle adjacent or repeated slots.
+                let mut j = self.text.len;
+                while j > slot.offset {
+                    j -= 1;
+                    self.text.bytes[j + part.len] = self.text.bytes[j];
+                }
+                j = 0;
+                while j < part.len { self.text.bytes[slot.offset + j] = part.bytes[j]; j += 1; }
+                self.text.len += part.len;
+                shift += part.len;
+                self.slots[i].filled = true;
+                found = true;
+            }
+            i += 1;
+        }
+        if !found { return Err(Error::Rejected); }
+        self.failed = false;
+        Ok(())
+    }
+
+    pub fn argument<T: FieldValue>(&mut self, arg: &T) -> Result<(), Error> {
+        if self.named { return Err(Error::Rejected); }
+        if let Err(e) = self.place("", arg) { return Err(e); }
+        self.next_arg += 1;
+        Ok(())
+    }
+
+    pub fn named_argument<T: FieldValue>(&mut self, name: &str, arg: &T) -> Result<(), Error> {
+        if name.len() == 0 { return Err(Error::EmptyName); }
+        self.named = true;
+        self.place(name, arg)
+    }
+
+    pub fn finish(&mut self, rest: &Fields) -> Result<Fields, Error> {
+        if self.failed { return Err(Error::Rejected); }
+        if self.at == 0 {
+            if let Err(e) = self.parse() { self.failed = true; return Err(e); }
+        }
+        let mut i = 0usize;
+        while i < self.count {
+            if !self.slots[i].filled { return Err(Error::Missing); }
+            i += 1;
+        }
+        let mut fields = Fields::new();
+        if let Err(e) = fields.record(b"message", Value::Debug(self.text)) { return Err(e); }
+        match fields.merge(rest) { Ok(()) => Ok(fields), Err(e) => Err(e) }
+    }
+}
+
+// Two format arguments have the same macro shape as the original
+// (target bytes, event name, fields) shorthand. Select by literal type
+// before evaluating the arguments so disabled sites stay lazy.
+pub trait EventStart {
+    type Start: Drop;
+    fn start(self) -> Self::Start;
+}
+impl<'a> EventStart for &'a str {
+    type Start = Message<'a>;
+    fn start(self) -> Message<'a> { Message::new(self) }
+}
+// With a string target, the old target/name/fields form is also
+// valid. A placeholder distinguishes a format from that target.
+pub trait EventTail {
+    fn complete_pair(&self, message: &mut Message<'_>) -> Result<Fields, Error>;
+}
+impl<T: FieldValue> EventTail for T {
+    fn complete_pair(&self, message: &mut Message<'_>) -> Result<Fields, Error> {
+        if let Err(e) = message.argument(self) { return Err(e); }
+        message.finish(&Fields::new())
+    }
+}
+impl EventTail for Fields {
+    fn complete_pair(&self, message: &mut Message<'_>) -> Result<Fields, Error> {
+        if message.at != 0 { return Err(Error::Rejected); }
+        Ok(*self)
+    }
+}
+impl<'a> Message<'a> {
+    fn has_format(&self) -> bool {
+        let mut i = 0usize;
+        while i < self.pattern.len() {
+            if self.pattern.as_bytes()[i] == b'{' { return true; }
+            i += 1;
+        }
+        false
+    }
+    pub fn enabled(&self, meta: &crate::Metadata) -> bool {
+        !self.has_format() || crate::dispatcher::enabled(meta)
+    }
+    pub fn first<T: FieldValue>(&mut self, meta: &mut crate::Metadata, value: &T) -> Result<bool, Error> {
+        if self.has_format() {
+            return match self.argument(value) { Ok(()) => Ok(true), Err(e) => Err(e) };
+        }
+        meta.target = match Text::from_str(self.pattern) { Ok(t) => t, Err(e) => return Err(e) };
+        meta.name = match value.field_value() {
+            Ok(Value::Text(t)) | Ok(Value::Bytes(t)) => t,
+            Err(e) => return Err(e), _ => return Err(Error::Rejected),
+        };
+        if meta.name.len == 0 || meta.target.len == 0 { return Err(Error::EmptyName); }
+        Ok(crate::dispatcher::enabled(meta))
+    }
+    pub fn second<T: EventTail>(&mut self, value: &T) -> Result<Fields, Error> {
+        value.complete_pair(self)
+    }
+}
+
+#[derive(Drop)]
+pub struct ExplicitSite<'a, const N: usize> { target: &'a [u8; N] }
+impl<'a, const N: usize> EventStart for &'a [u8; N] {
+    type Start = ExplicitSite<'a, N>;
+    fn start(self) -> ExplicitSite<'a, N> { ExplicitSite { target: self } }
+}
+impl<'a, const N: usize> ExplicitSite<'a, N> {
+    pub fn enabled(&self, meta: &crate::Metadata) -> bool { true }
+    pub fn first<T: MetadataText + core::Copy>(&mut self, meta: &mut crate::Metadata, name: &T) -> Result<bool, Error> {
+        meta.target = match Text::new(self.target) { Ok(t) => t, Err(e) => return Err(e) };
+        meta.name = match Text::from_name(*name) { Ok(t) => t, Err(e) => return Err(e) };
+        if meta.name.len == 0 || meta.target.len == 0 { return Err(Error::EmptyName); }
+        Ok(crate::dispatcher::enabled(meta))
+    }
+    pub fn second(&mut self, fields: &Fields) -> Result<Fields, Error> { Ok(*fields) }
 }

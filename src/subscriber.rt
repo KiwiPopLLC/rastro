@@ -1,5 +1,6 @@
 //! Dispatch is task-local by ownership. Span creation, entry and closure
 //! are distinct so callers can enter a span again after a suspension.
+use core::Option::{Some, None};
 use crate::{Span, Fields, Text};
 
 #[derive(Copy, Drop)]
@@ -36,20 +37,55 @@ impl LevelFilter {
 }
 
 #[derive(Copy, Drop)]
+enum Location<T> { Missing, Known(T) }
+
+#[derive(Copy, Drop)]
 pub struct Metadata {
     pub target: Text,
     pub name: Text,
     pub level: Level,
+    file: Location<Text>,
+    module_path: Location<Text>,
+    line: Location<u32>,
 }
 
 impl Metadata {
+    pub fn with_line(mut self, value: u32) -> Self {
+        self.line = Location::Known(value);
+        self
+    }
+    pub fn line(&self) -> core::Option<u32> {
+        match &self.line { Location::Known(v) => Some(*v), _ => None }
+    }
+
+    pub fn with_module_path(mut self, value: Text) -> Self {
+        self.module_path = Location::Known(value);
+        self
+    }
+    pub fn module_path(&self) -> core::Option<&Text> {
+        match &self.module_path { Location::Known(v) => Some(v), _ => None }
+    }
+
+    pub fn with_file(mut self, value: Text) -> Self {
+        self.file = Location::Known(value);
+        self
+    }
+    pub fn file(&self) -> core::Option<&Text> {
+        match &self.file { Location::Known(v) => Some(v), _ => None }
+    }
+
+    pub fn level(&self) -> &Level { &self.level }
+    pub fn target(&self) -> &Text { &self.target }
+    pub fn name(&self) -> &Text { &self.name }
+
     pub fn new<const T: usize, const N: usize>(
         target: &[u8; T], name: &[u8; N], level: Level
     ) -> Result<Metadata, Error> {
         if N == 0 || T == 0 { return Err(Error::EmptyName); }
         let target = match Text::new(target) { Ok(t) => t, Err(e) => return Err(e) };
         let name = match Text::new(name) { Ok(t) => t, Err(e) => return Err(e) };
-        Ok(Metadata { target, name, level })
+        Ok(Metadata { target, name, level, file: Location::Missing,
+            module_path: Location::Missing, line: Location::Missing })
     }
 }
 
@@ -57,7 +93,42 @@ impl Metadata {
 pub enum Parent { Root, Span(Span) }
 
 #[derive(Copy, Drop)]
-pub struct Event { pub parent: Parent, pub metadata: Metadata, pub fields: Fields }
+pub struct Event {
+    pub parent: Parent,
+    pub metadata: Metadata,
+    pub fields: Fields,
+    pub current: Parent,
+    contextual: bool,
+}
+
+impl Event {
+    pub fn new(metadata: Metadata, fields: Fields) -> Event {
+        let current = crate::dispatcher::current_span();
+        Event { parent: current, metadata, fields, current, contextual: true }
+    }
+    pub fn new_child_of(parent: Parent, metadata: Metadata, fields: Fields) -> Event {
+        Event { parent, metadata, fields, current: crate::dispatcher::current_span(), contextual: false }
+    }
+    pub fn is_contextual(&self) -> bool { self.contextual }
+    pub fn is_root(&self) -> bool {
+        match self.parent { Parent::Root => !self.contextual, _ => false }
+    }
+    pub fn parent(&self) -> core::Option<Span> {
+        if self.contextual { return core::Option::None; }
+        match self.parent {
+            Parent::Span(s) => core::Option::Some(s), Parent::Root => core::Option::None,
+        }
+    }
+    pub fn fields(&self) -> crate::field::Iter<'_> { self.fields.iter() }
+    pub fn metadata(&self) -> &Metadata { &self.metadata }
+    pub fn record<V: crate::Visit>(&self, visitor: &mut V) { self.fields.visit(visitor); }
+    pub fn child_of(parent: Parent, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        crate::dispatcher::event_child_of(parent, metadata, fields)
+    }
+    pub fn dispatch(metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        crate::dispatcher::event(metadata, fields)
+    }
+}
 
 #[derive(Copy, Drop)]
 pub enum Notification {
@@ -70,7 +141,17 @@ pub enum Notification {
     Close(Span),
 }
 
+#[derive(Copy, Drop)]
+pub enum Activity { Inactive, Active(Metadata, Span) }
+
+pub type Scope = [Activity; 8];
+
 pub trait Subscriber {
+    fn event_enabled(&self, _event: &Event, _scope: &crate::subscriber::Scope) -> bool { true }
+    fn accepts_span(&self, _meta: &Metadata, _fields: &Fields, _scope: &Scope) -> bool { true }
+    fn enabled_in(&self, metadata: &Metadata, _span: bool, _scope: &Scope) -> bool {
+        self.enabled(metadata)
+    }
     fn enabled(&self, metadata: &Metadata) -> bool { true }
     fn record(&mut self, notification: Notification) -> Result<(), Error>;
 }
@@ -105,11 +186,31 @@ impl<const N: usize> Subscriber for Registry<N> {
     }
 }
 
+/// A default that suppresses events and spans even inside an active scope.
+#[derive(Copy, Drop)]
+pub struct NoSubscriber {}
+impl NoSubscriber {
+    pub fn new() -> Self { NoSubscriber {} }
+}
+
+impl Subscriber for NoSubscriber {
+    fn enabled(&self, _metadata: &Metadata) -> bool { false }
+    fn record(&mut self, _notification: Notification) -> Result<(), Error> { Ok(()) }
+}
+
+impl Dispatch<NoSubscriber> {
+    pub fn none() -> Self { Dispatch::new(NoSubscriber::new()) }
+}
+
 #[derive(Drop)]
 pub struct Dispatch<S> {
     subscriber: S,
     max_level: LevelFilter,
+    last_id: u64,
     live: [Parent; 8],
+    metadata: Scope,
+    declarations: [crate::field::FieldSet; 8],
+    scope: Scope,
     stack: [Parent; 8],
     depth: usize,
 }
@@ -122,7 +223,9 @@ impl<S: Subscriber> Dispatch<S> {
     pub fn new(subscriber: S) -> Dispatch<S> {
         Dispatch {
             subscriber, max_level: LevelFilter::TRACE,
-            live: [Parent::Root; 8], stack: [Parent::Root; 8], depth: 0,
+            declarations: [crate::field::FieldSet::new(&Fields::new()); 8],
+            metadata: [Activity::Inactive; 8], scope: [Activity::Inactive; 8],
+            last_id: 1, live: [Parent::Root; 8], stack: [Parent::Root; 8], depth: 0,
         }
     }
 
@@ -136,11 +239,26 @@ impl<S: Subscriber> Dispatch<S> {
     pub fn into_inner(self) -> S { self.subscriber }
 
     pub fn enabled(&self, metadata: &Metadata) -> bool {
-        self.max_level.enabled(metadata.level) && self.subscriber.enabled(metadata)
+        self.max_level.enabled(metadata.level) && self.subscriber.enabled_in(metadata, false, &self.scope)
+    }
+
+    pub fn span_enabled(&self, metadata: &Metadata) -> bool {
+        self.max_level.enabled(metadata.level) && self.subscriber.enabled_in(metadata, true, &self.scope)
     }
 
     pub fn current_span(&self) -> Parent {
         if self.depth == 0 { Parent::Root } else { self.stack[self.depth - 1] }
+    }
+
+    pub fn metadata(&self, span: Span) -> core::Option<Metadata> {
+        match self.describe(span) { Some((meta, _)) => Some(meta), None => None }
+    }
+
+    pub(crate) fn describe(&self, span: Span) -> core::Option<(Metadata, crate::field::FieldSet)> {
+        if let Ok(i) = self.find(span) {
+            if let Activity::Active(meta, _) = self.metadata[i] { return Some((meta, self.declarations[i])); }
+        }
+        None
     }
 
     fn find(&self, span: Span) -> Result<usize, Error> {
@@ -155,10 +273,56 @@ impl<S: Subscriber> Dispatch<S> {
     }
 
     pub fn new_span(&mut self, span: Span, meta: Metadata, fields: Fields) -> Result<bool, Error> {
-        if !self.enabled(&meta) { return Ok(false); }
+        if !self.span_enabled(&meta) || !self.subscriber.accepts_span(&meta, &fields, &self.scope) {
+            return Ok(false);
+        }
         if span.span_id == 0 || (span.span_id == 1) != (span.parent_id == 0) {
             return Err(Error::InvalidSpan);
         }
+        self.register(span, meta, fields)
+    }
+
+    /// Generate a dispatcher-local ID. Manual request roots keep ID 1.
+    /// Never reuse an automatic ID, even after closing its span.
+    pub fn create_span(&mut self, meta: Metadata, fields: Fields) -> Result<Span, Error> {
+        let parent = self.current_span();
+        self.create_span_child_of(parent, meta, fields)
+    }
+
+    pub fn create_span_child_of(&mut self, parent: Parent, meta: Metadata, fields: Fields) -> Result<Span, Error> {
+        if !self.span_enabled(&meta) || !self.subscriber.accepts_span(&meta, &fields, &self.scope) {
+            return Ok(Span::none());
+        }
+        if let Parent::Span(p) = parent {
+            if let Err(e) = self.find(p) { return Err(e); }
+        }
+        let mut id = self.last_id;
+        loop {
+            if id == 18446744073709551615 { return Err(Error::Full); }
+            id += 1;
+            let mut used = false;
+            let mut i = 0usize;
+            while i < 8 {
+                if let Parent::Span(s) = self.live[i] {
+                    // A new root also needs a fresh trace, including when
+                    // callers have supplied their own request identifiers.
+                    if s.span_id == id || s.trace_id == id { used = true; }
+                }
+                i += 1;
+            }
+            if !used { break; }
+        }
+        let span = match parent {
+            Parent::Root => Span { trace_id: id, span_id: id, parent_id: 0 },
+            Parent::Span(p) => Span { trace_id: p.trace_id, span_id: id, parent_id: p.span_id },
+        };
+        match self.register(span, meta, fields) {
+            Ok(_) => { self.last_id = id; Ok(span) }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn register(&mut self, span: Span, meta: Metadata, fields: Fields) -> Result<bool, Error> {
         let mut vacant = 8usize;
         let mut parent = span.parent_id == 0;
         let mut i = 0usize;
@@ -176,6 +340,8 @@ impl<S: Subscriber> Dispatch<S> {
         if vacant >= 8 { return Err(Error::Full); }
         if let Err(e) = self.subscriber.record(Notification::NewSpan(span, meta, fields)) { return Err(e); }
         self.live[vacant] = Parent::Span(span);
+        self.declarations[vacant] = crate::field::FieldSet::new(&fields);
+        self.metadata[vacant] = Activity::Active(meta, span);
         Ok(true)
     }
 
@@ -192,9 +358,10 @@ impl<S: Subscriber> Dispatch<S> {
     }
 
     pub fn enter(&mut self, span: Span) -> Result<(), Error> {
-        if let Err(e) = self.find(span) { return Err(e); }
+        let slot = match self.find(span) { Ok(v) => v, Err(e) => return Err(e) };
         if self.depth >= 8 { return Err(Error::Full); }
         if let Err(e) = self.subscriber.record(Notification::Enter(span)) { return Err(e); }
+        self.scope[self.depth] = self.metadata[slot];
         self.stack[self.depth] = Parent::Span(span);
         self.depth += 1;
         Ok(())
@@ -207,12 +374,25 @@ impl<S: Subscriber> Dispatch<S> {
             Parent::Root => return Err(Error::Unbalanced),
         }
         self.depth -= 1;
+        self.scope[self.depth] = Activity::Inactive;
         self.subscriber.record(Notification::Exit(span))
     }
 
     pub fn event(&mut self, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        self.emit(self.current_span(), true, metadata, fields)
+    }
+
+    pub fn event_child_of(&mut self, parent: Parent, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
+        self.emit(parent, false, metadata, fields)
+    }
+
+    fn emit(&mut self, parent: Parent, contextual: bool, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
         if !self.enabled(&metadata) { return Ok(false); }
-        let event = Event { parent: self.current_span(), metadata, fields };
+        if let Parent::Span(s) = parent {
+            if let Err(e) = self.find(s) { return Err(e); }
+        }
+        let event = Event { parent, metadata, fields, current: self.current_span(), contextual };
+        if !self.subscriber.event_enabled(&event, &self.scope) { return Ok(false); }
         match self.subscriber.record(Notification::Event(event)) {
             Ok(()) => Ok(true),
             Err(e) => Err(e),
@@ -237,11 +417,17 @@ impl<S: Subscriber> Dispatch<S> {
         }
         if let Err(e) = self.subscriber.record(Notification::Close(span)) { return Err(e); }
         self.live[index] = Parent::Root;
+        self.declarations[index] = crate::field::FieldSet::new(&Fields::new());
+        self.metadata[index] = Activity::Inactive;
         Ok(())
     }
 }
 
-pub use crate::dispatcher::SetGlobalDefaultError;
+pub use crate::dispatcher::{SetGlobalDefaultError, DefaultGuard};
+
+pub fn set_default<S: Subscriber + Drop + 'static>(subscriber: S) -> Result<DefaultGuard, SetGlobalDefaultError> {
+    crate::dispatcher::set_default(Dispatch::new(subscriber))
+}
 
 /// Own a subscriber for a synchronous call. Use dispatcher::with_default
 /// to borrow a Dispatch and inspect its subscriber after the call.
@@ -254,4 +440,60 @@ pub fn set_global_default<S: Subscriber + Drop + 'static>(
     subscriber: S
 ) -> Result<(), SetGlobalDefaultError> {
     crate::dispatcher::set_global_default(Dispatch::new(subscriber))
+}
+
+#[derive(Copy, Drop)]
+pub struct ParseLevelError {}
+
+impl Level {
+    pub fn from_str<const N: usize>(input: &[u8; N]) -> Result<Level, ParseLevelError> {
+        if N == 0 { return Err(ParseLevelError {}); }
+        match LevelFilter::from_str(input) {
+            Ok(filter) => match filter.into_level() {
+                core::Option::Some(level) => Ok(level),
+                core::Option::None => Err(ParseLevelError {}),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self.0 {
+            1 => "ERROR", 2 => "WARN", 3 => "INFO", 4 => "DEBUG", _ => "TRACE",
+        }
+    }
+}
+
+impl LevelFilter {
+    pub fn from_level(level: Level) -> LevelFilter { LevelFilter(level.0) }
+
+    pub fn into_level(self) -> core::Option<Level> {
+        if self.0 == 0 { core::Option::None } else { core::Option::Some(Level(self.0)) }
+    }
+
+    pub fn from_str<const N: usize>(input: &[u8; N]) -> Result<LevelFilter, ParseLevelError> {
+        if N == 0 { return Ok(LevelFilter::ERROR); }
+        match crate::filter::env::level(input, 0, N) {
+            Ok(filter) => Ok(filter),
+            Err(_) => Err(ParseLevelError {}),
+        }
+    }
+}
+
+/// Macro support. Oversized optional source fields never discard an event.
+impl Metadata {
+    pub fn at_callsite(level: Level, file: &str, line: u32, module: &str, label: &str,
+        target: core::Option<Result<Text, Error>>, name: core::Option<Result<Text, Error>>)
+        -> Result<Self, Error> {
+        let t = match target { Some(v) => v, None => Text::from_str(module) };
+        let n = match name { Some(v) => v, None => Text::site(label, file, line) };
+        let target = match t { Ok(v) => v, Err(e) => return Err(e) };
+        let name = match n { Ok(v) => v, Err(e) => return Err(e) };
+        if target.len() == 0 || name.len() == 0 { return Err(Error::EmptyName); }
+        let mut meta = Metadata { target, name, level, file: Location::Missing,
+            module_path: Location::Missing, line: Location::Known(line) };
+        if let Ok(v) = Text::from_str(file) { meta = meta.with_file(v); }
+        if let Ok(v) = Text::from_str(module) { meta = meta.with_module_path(v); }
+        Ok(meta)
+    }
 }

@@ -1,4 +1,5 @@
 //! Structured tracing with explicit span ownership and optional scoped defaults.
+mod thread;
 
 #[derive(Copy, Drop)]
 pub struct Span {
@@ -83,6 +84,7 @@ impl<const N: usize> Subscriber for Memory<N> {
     }
 }
 
+mod float;
 pub mod field;
 pub mod subscriber;
 pub mod dispatcher;
@@ -91,7 +93,7 @@ pub mod instrument;
 mod macros;
 
 pub use field::{Field, Fields, Text, Value, Visit};
-pub use subscriber::{Dispatch, Level, LevelFilter, Metadata, Notification, Registry};
+pub use subscriber::{Dispatch, Level, LevelFilter, ParseLevelError, Metadata, Notification, Registry};
 pub use instrument::{Instrument, Instrumented};
 pub mod filter;
 
@@ -103,6 +105,22 @@ pub mod layer;
 pub use filter::EnvFilter;
 
 pub mod prelude {
+    pub use crate::util::SubscriberInitExt;
     pub use crate::layer::SubscriberExt;
     pub use crate::{Instrument, WithSubscriber};
 }
+
+pub mod util;
+pub use fmt::fmt;
+
+/// Dispatch already owns the active span table. A layer stack needs no
+/// additional event history unless the caller selects Registry<N>.
+#[derive(Drop)]
+pub struct SpanRegistry {}
+
+pub fn registry() -> SpanRegistry { SpanRegistry {} }
+
+impl subscriber::Subscriber for SpanRegistry {
+    fn record(&mut self, _note: Notification) -> Result<(), subscriber::Error> { Ok(()) }
+}
+pub mod reload;
