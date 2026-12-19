@@ -5,6 +5,8 @@ A task carries an explicit span across suspension points. Emitting an event
 copies the current span into the event, so switching tasks cannot change
 earlier records. The library has no dependency on an async runtime.
 
+[tracing and tracing-subscriber compatibility and remaining differences](PARITY.md)
+
 ```rattle
 use rastro::{Memory, Span};
 
