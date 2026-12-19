@@ -202,18 +202,28 @@ fn span_api() -> u8 {
     let span = Span::request(301);
     let prior = Span::request(302);
     if let core::Option::Some(_) = span.metadata() { return 191; }
-    match rastro::info_span!(span, b"app", b"work", Fields::new()) { Ok(true) => {}, _ => return 192 }
+    let mut initial = Fields::new();
+    if let Err(_) = initial.record(b"ready", Value::Bool(true)) { return 207; }
+    if let Err(_) = initial.record(b"n", Value::Empty) { return 208; }
+    match rastro::info_span!(span, b"app", b"work", initial) { Ok(true) => {}, _ => return 192 }
     match rastro::info_span!(prior, b"app", b"prior", Fields::new()) { Ok(true) => {}, _ => return 193 }
     match span.metadata() {
         core::Option::Some(m) => if !m.target().is(b"app") || !m.name().is(b"work") { return 194; },
         _ => return 195,
     }
+    if !span.has_field(b"ready") || !span.has_field(b"n") || span.has_field(b"other") { return 209; }
+    if prior.has_field(b"n") || Span::none().has_field(b"n") { return 210; }
     match span.record(b"n", Value::U64(42)) { Ok(true) => {}, _ => return 196 }
+    match span.field(b"n") {
+        core::Option::Some(f) => if !f.name().is(b"n") || f.index() != 1 { return 211; },
+        _ => return 212,
+    }
     match span.follows_from(prior) { Ok(true) => {}, _ => return 197 }
     match span.follows_from(Span::none()) { Ok(false) => {}, _ => return 198 }
     match Span::none().record_all(Fields::new()) { Ok(false) => {}, _ => return 199 }
     match dispatcher::try_close(span) { Ok(true) => {}, _ => return 200 }
     if let core::Option::Some(_) = span.metadata() { return 201; }
+    if span.has_field(b"n") { return 213; }
     match span.record(b"n", Value::U64(43)) { Err(Error::InvalidSpan) => 0, _ => 202 }
 }
 

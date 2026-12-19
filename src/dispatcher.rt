@@ -21,7 +21,7 @@ enum Action {
 #[derive(Copy, Drop)]
 enum Slot {
     Empty,
-    Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent, fn(*mut u8, Span) -> core::Option<Metadata>),
+    Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent, fn(*mut u8, Span) -> core::Option<(Metadata, crate::field::FieldSet)>),
 }
 
 struct State { global: Slot, local: Slot, busy: bool, installed: bool }
@@ -59,13 +59,20 @@ fn parent<S: Subscriber>(ptr: *mut u8) -> Parent {
     unsafe { (*(ptr as *mut Dispatch<S>)).current_span() }
 }
 
-fn metadata<S: Subscriber>(ptr: *mut u8, span: Span) -> core::Option<Metadata> {
+fn metadata<S: Subscriber>(ptr: *mut u8, span: Span) -> core::Option<(Metadata, crate::field::FieldSet)> {
     // bind pairs this callback with a live Dispatch<S>. Return a copy so
     // the borrow ends before the dispatch can be released or replaced.
-    unsafe { (*(ptr as *mut Dispatch<S>)).metadata(span) }
+    unsafe { (*(ptr as *mut Dispatch<S>)).describe(span) }
 }
 
 pub fn span_metadata(span: Span) -> core::Option<Metadata> {
+    match describe(span) {
+        core::Option::Some((meta, _)) => core::Option::Some(meta),
+        core::Option::None => core::Option::None,
+    }
+}
+
+pub(crate) fn describe(span: Span) -> core::Option<(Metadata, crate::field::FieldSet)> {
     match acquire() {
         Slot::Empty => core::Option::None,
         Slot::Bound(ptr, _, _, lookup) => {

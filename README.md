@@ -422,3 +422,11 @@ filters first. Accepted callbacks run from the innermost observer out,
 after the subscriber accepts the record. `core::Option<L>` can serve as
 a layer. None permits all records and observes nothing. These filters
 apply to the entire subscriber.
+
+`Span::field(b"name")` returns a copied `field::DeclaredField` with
+`name()` and a zero-based `index()`. `Span::has_field` also recognizes
+`field::Empty` declarations. The active dispatch retains only the six
+initial field names for this lookup. Later records do not extend that
+list. Unlike tracing's static callsite metadata, lookup requires the
+span to be live in the current dispatch. The existing record API still
+allows dynamic records beyond the initial declaration.

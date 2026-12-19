@@ -209,3 +209,39 @@ impl<'a> Iter<'a> {
         }
     }
 }
+
+/// A span's declared names stay fixed even when the recorded values change.
+#[derive(Copy, Drop)]
+pub struct FieldSet { names: [Text; 6], len: usize }
+
+impl FieldSet {
+    pub(crate) fn new(fields: &Fields) -> Self {
+        let mut out = FieldSet { names: [Text { bytes: [0u8; 48], len: 0 }; 6], len: 0 };
+        let mut it = fields.iter();
+        while let core::Option::Some(f) = it.next() {
+            out.names[out.len] = f.name;
+            out.len += 1;
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn field<const N: usize>(&self, key: &[u8; N]) -> core::Option<DeclaredField> {
+        let mut i = 0usize;
+        while i < self.len {
+            let name = self.names[i];
+            if name.is(key) { return core::Option::Some(DeclaredField { name, index: i }); }
+            i += 1;
+        }
+        core::Option::None
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct DeclaredField { name: Text, index: usize }
+
+impl DeclaredField {
+    pub fn name(&self) -> &Text { &self.name }
+    pub fn index(&self) -> usize { self.index }
+}

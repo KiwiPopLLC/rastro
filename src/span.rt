@@ -113,3 +113,15 @@ impl Span {
         crate::dispatcher::record_follows_from(*self, prior)
     }
 }
+
+impl Span {
+    pub fn field<const N: usize>(&self, name: &[u8; N]) -> core::Option<crate::field::DeclaredField> {
+        match crate::dispatcher::describe(*self) {
+            core::Option::Some((_, names)) => names.field(name),
+            core::Option::None => core::Option::None,
+        }
+    }
+    pub fn has_field<const N: usize>(&self, name: &[u8; N]) -> bool {
+        match self.field(name) { core::Option::Some(_) => true, _ => false }
+    }
+}

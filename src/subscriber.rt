@@ -192,6 +192,7 @@ pub struct Dispatch<S> {
     max_level: LevelFilter,
     live: [Parent; 8],
     metadata: Scope,
+    declarations: [crate::field::FieldSet; 8],
     scope: Scope,
     stack: [Parent; 8],
     depth: usize,
@@ -205,6 +206,7 @@ impl<S: Subscriber> Dispatch<S> {
     pub fn new(subscriber: S) -> Dispatch<S> {
         Dispatch {
             subscriber, max_level: LevelFilter::TRACE,
+            declarations: [crate::field::FieldSet::new(&Fields::new()); 8],
             metadata: [Activity::Inactive; 8], scope: [Activity::Inactive; 8],
             live: [Parent::Root; 8], stack: [Parent::Root; 8], depth: 0,
         }
@@ -232,10 +234,14 @@ impl<S: Subscriber> Dispatch<S> {
     }
 
     pub fn metadata(&self, span: Span) -> core::Option<Metadata> {
+        match self.describe(span) { Some((meta, _)) => Some(meta), None => None }
+    }
+
+    pub(crate) fn describe(&self, span: Span) -> core::Option<(Metadata, crate::field::FieldSet)> {
         if let Ok(i) = self.find(span) {
-            if let Activity::Active(meta, _) = self.metadata[i] { return core::Option::Some(meta); }
+            if let Activity::Active(meta, _) = self.metadata[i] { return Some((meta, self.declarations[i])); }
         }
-        core::Option::None
+        None
     }
 
     fn find(&self, span: Span) -> Result<usize, Error> {
@@ -273,6 +279,7 @@ impl<S: Subscriber> Dispatch<S> {
         if vacant >= 8 { return Err(Error::Full); }
         if let Err(e) = self.subscriber.record(Notification::NewSpan(span, meta, fields)) { return Err(e); }
         self.live[vacant] = Parent::Span(span);
+        self.declarations[vacant] = crate::field::FieldSet::new(&fields);
         self.metadata[vacant] = Activity::Active(meta, span);
         Ok(true)
     }
@@ -349,6 +356,7 @@ impl<S: Subscriber> Dispatch<S> {
         }
         if let Err(e) = self.subscriber.record(Notification::Close(span)) { return Err(e); }
         self.live[index] = Parent::Root;
+        self.declarations[index] = crate::field::FieldSet::new(&Fields::new());
         self.metadata[index] = Activity::Inactive;
         Ok(())
     }
