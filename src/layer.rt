@@ -26,7 +26,7 @@ impl<L, S> Layered<L, S> {
     pub fn inner_mut(&mut self) -> &mut S { &mut self.inner }
     pub fn layer(&self) -> &L { &self.layer }
     pub fn layer_mut(&mut self) -> &mut L { &mut self.layer }
-    pub fn into_inner(self) -> S { self.inner }
+    pub fn into_inner(self) -> S where L: Drop { self.inner }
 }
 
 impl<L: Layer, S: Subscriber> Subscriber for Layered<L, S> {
