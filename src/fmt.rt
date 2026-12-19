@@ -1,6 +1,6 @@
 //! Line-oriented output for structured subscribers. Each call to the writer
 //! receives a complete line, including the trailing newline.
-use crate::{Field, Fields, Level, LevelFilter, Metadata, Span, Text, Value, Visit};
+use crate::{Field, Fields, LevelFilter, Metadata, Span, Text, Value, Visit};
 use crate::subscriber::{Error, Notification, Parent};
 
 pub trait Writer {
@@ -375,11 +375,9 @@ impl Line {
     fn level(&mut self, meta: &Metadata) {
         self.key(b"level");
         if self.json { self.byte(b'"'); }
-        if meta.level.equals(Level::ERROR) { self.raw(b"ERROR"); }
-        else if meta.level.equals(Level::WARN) { self.raw(b"WARN"); }
-        else if meta.level.equals(Level::INFO) { self.raw(b"INFO"); }
-        else if meta.level.equals(Level::DEBUG) { self.raw(b"DEBUG"); }
-        else { self.raw(b"TRACE"); }
+        let name = meta.level().as_str();
+        let mut i = 0usize;
+        while i < name.len() { self.byte(name.as_bytes()[i]); i += 1; }
         if self.json { self.byte(b'"'); }
     }
 

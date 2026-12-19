@@ -152,3 +152,44 @@ impl Fields {
         }
     }
 }
+
+impl Field {
+    pub fn name(&self) -> &Text { &self.name }
+}
+
+impl Fields {
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+
+    pub fn iter(&self) -> Iter<'_> { Iter { fields: self, front: 0, back: self.len } }
+
+    pub fn field<const N: usize>(&self, key: &[u8; N]) -> core::Option<&Field> {
+        let mut it = self.iter();
+        while let core::Option::Some(f) = it.next() {
+            if f.name().is(key) { return core::Option::Some(f); }
+        }
+        core::Option::None
+    }
+}
+
+/// Recorded fields in insertion order. Replacements retain their position.
+#[derive(Drop)]
+pub struct Iter<'a> { fields: &'a Fields, front: usize, back: usize }
+
+impl<'a> Iter<'a> {
+    pub fn len(&self) -> usize { self.back - self.front }
+    pub fn next(&mut self) -> core::Option<&'a Field> {
+        if self.front == self.back { return core::Option::None; }
+        let i = self.front;
+        self.front += 1;
+        match &self.fields.slots[i] {
+            Slot::Set(f) => core::Option::Some(f), Slot::Empty => core::Option::None,
+        }
+    }
+    pub fn next_back(&mut self) -> core::Option<&'a Field> {
+        if self.front == self.back { return core::Option::None; }
+        self.back -= 1;
+        match &self.fields.slots[self.back] {
+            Slot::Set(f) => core::Option::Some(f), Slot::Empty => core::Option::None,
+        }
+    }
+}

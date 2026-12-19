@@ -43,6 +43,10 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    pub fn level(&self) -> &Level { &self.level }
+    pub fn target(&self) -> &Text { &self.target }
+    pub fn name(&self) -> &Text { &self.name }
+
     pub fn new<const T: usize, const N: usize>(
         target: &[u8; T], name: &[u8; N], level: Level
     ) -> Result<Metadata, Error> {
@@ -83,6 +87,7 @@ impl Event {
             Parent::Span(s) => core::Option::Some(s), Parent::Root => core::Option::None,
         }
     }
+    pub fn fields(&self) -> crate::field::Iter<'_> { self.fields.iter() }
     pub fn metadata(&self) -> &Metadata { &self.metadata }
     pub fn record<V: crate::Visit>(&self, visitor: &mut V) { self.fields.visit(visitor); }
     pub fn child_of(parent: Parent, metadata: Metadata, fields: Fields) -> Result<bool, Error> {
@@ -354,10 +359,7 @@ impl LevelFilter {
 
     pub fn from_str<const N: usize>(input: &[u8; N]) -> Result<LevelFilter, ParseLevelError> {
         if N == 0 { return Ok(LevelFilter::ERROR); }
-        let mut start = if input[0] == b'+' { 1usize } else { 0usize };
-        while start + 1 < N && input[start] == b'0' { start += 1; }
-        if start != 0 && N - start != 1 { return Err(ParseLevelError {}); }
-        match crate::filter::env::level(input, start, N) {
+        match crate::filter::env::level(input, 0, N) {
             Ok(filter) => Ok(filter),
             Err(_) => Err(ParseLevelError {}),
         }

@@ -153,6 +153,8 @@ fn polls(span: Span, meta: Metadata) -> u8 {
 }
 
 pub fn run() -> u8 {
+    let fields_code = field_order();
+    if fields_code != 0 { return fields_code; }
     let f = filters();
     if f != 0 { return f; }
     let checked = fields();
@@ -261,5 +263,29 @@ fn parents(span: Span, meta: Metadata) -> u8 {
         },
         _ => return 247,
     }
+    0
+}
+
+fn field_order() -> u8 {
+    use core::Option::{Some, None};
+    let mut fields = Fields::new();
+    if !fields.is_empty() { return 151; }
+    if let Err(_) = fields.record(b"id", Value::U64(1)) { return 152; }
+    if let Err(_) = fields.record(b"ok", Value::Bool(true)) { return 153; }
+    if let Err(_) = fields.record(b"id", Value::U64(2)) { return 154; }
+    if let Some(_) = fields.field(b"missing") { return 155; }
+    match fields.field(b"id") {
+        Some(f) => match f.value { Value::U64(2) => {}, _ => return 156 },
+        None => return 157,
+    }
+    let meta = match Metadata::new(b"api", b"request", Level::INFO) { Ok(v) => v, _ => return 158 };
+    let event = rastro::subscriber::Event::new(meta, fields);
+    let mut it = event.fields();
+    if it.len() != 2 { return 159; }
+    match it.next_back() { Some(f) => if !f.name().is(b"ok") { return 160; }, None => return 161 }
+    match it.next() { Some(f) => if !f.name().is(b"id") { return 162; }, None => return 163 }
+    if it.len() != 0 { return 164; }
+    if let Some(_) = it.next_back() { return 165; }
+    if let Some(_) = it.next() { return 166; }
     0
 }

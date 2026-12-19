@@ -354,3 +354,11 @@ conversion. The JSON formatter matches tracing-subscriber's debug
 fallback for these fields. It writes wide integers as decimal strings
 and byte sequences as lowercase hex strings such as `"[00 01 ff]"`.
 The [output tests](tests/output.rt) include both 128-bit extremes.
+
+`Event::fields()` and `Fields::iter()` borrow recorded fields in insertion
+order. They expose `len`, `next` and `next_back`. Updating a value
+preserves its position. `Fields::field` finds a field by name. Unlike a
+static tracing callsite, the iterator omits names without a recorded value.
+Metadata exposes `target()`, `name()` and `level()` alongside its public
+fields. Level directives accept unsigned numeric spellings with a plus
+or leading zeros, including `api=+04`. See [the field tests](tests/structured.rt).
