@@ -310,3 +310,11 @@ JSON follows tracing-subscriber. The optional `span` object uses an
 explicit span when provided and otherwise falls back to the current
 scope, even for an explicit root. The optional `spans` list always
 describes the entered scope. See [output tests](tests/output.rt).
+
+`Value::I128`, `Value::U128` and `Value::Bytes` dispatch to
+`Visit::record_i128`, `record_u128` and `record_bytes` respectively.
+Byte values use the existing 48-byte Text storage without UTF-8
+conversion. The JSON formatter matches tracing-subscriber's debug
+fallback for these fields. It writes wide integers as decimal strings
+and byte sequences as lowercase hex strings such as `"[00 01 ff]"`.
+The [output tests](tests/output.rt) include both 128-bit extremes.

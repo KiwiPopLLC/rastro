@@ -83,6 +83,8 @@ fn failed_exit() -> u8 {
 }
 
 pub fn run() -> u8 {
+    let rc = wide();
+    if rc != 0 { return rc; }
     let scope = contexts();
     if scope != 0 { return scope; }
     let line = json();
@@ -148,5 +150,41 @@ fn contexts() -> u8 {
     d.subscriber_mut().writer_mut().clear();
     if let Err(_) = rastro::info!(d, b"api", b"root", Fields::new()) { return 212; }
     if !equal(d.subscriber().writer(), b"{\"kind\":\"event\",\"name\":\"root\"}\n") { return 213; }
+    0
+}
+
+#[derive(Drop)]
+struct Types { seen: usize }
+
+impl rastro::Visit for Types {
+    fn record(&mut self, _field: &rastro::Field) { self.seen = 100; }
+    fn record_i128(&mut self, _field: &rastro::Field, v: i128) {
+        if v == -170141183460469231731687303715884105727i128 - 1 { self.seen += 1; }
+    }
+    fn record_u128(&mut self, _field: &rastro::Field, v: u128) {
+        if v == 340282366920938463463374607431768211455u128 { self.seen += 2; }
+    }
+    fn record_bytes(&mut self, _field: &rastro::Field, v: &Text) {
+        if v.is(&[0u8, 1, 255]) { self.seen += 4; }
+    }
+}
+
+fn wide() -> u8 {
+    let mut fields = Fields::new();
+    let max = 340282366920938463463374607431768211455u128;
+    let min = -170141183460469231731687303715884105727i128 - 1;
+    let raw = match Text::new(&[0u8, 1, 255]) { Ok(v) => v, _ => return 217 };
+    if let Err(_) = fields.record(b"wide", Value::U128(max)) { return 218; }
+    if let Err(_) = fields.record(b"low", Value::I128(min)) { return 219; }
+    if let Err(_) = fields.record(b"raw", Value::Bytes(raw)) { return 220; }
+    let mut types = Types { seen: 0 };
+    fields.visit(&mut types);
+    if types.seen != 7 { return 221; }
+    let mut d = Dispatch::new(Subscriber::new(Buffer::<256>::new()).json());
+    if let Err(_) = rastro::info!(d, b"api", b"wide", fields) { return 222; }
+    if !equal(d.subscriber().writer(),
+        b"{\"kind\":\"event\",\"level\":\"INFO\",\"target\":\"api\",\"name\":\"wide\",\"fields\":{\"wide\":\"340282366920938463463374607431768211455\",\"low\":\"-170141183460469231731687303715884105728\",\"raw\":\"[00 01 ff]\"}}\n") {
+        return 223;
+    }
     0
 }
