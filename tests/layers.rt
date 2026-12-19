@@ -73,7 +73,9 @@ pub fn run() -> u8 {
     if !mixed.enabled(&warn) { return 235; }
     let invalid = EnvFilter::new(b"db=wrong");
     if !invalid.enabled(&error) || invalid.enabled(&warn) { return 236; }
-    if !empty.enabled(&error) || empty.enabled(&warn) { return 175; }
+    if empty.enabled(&error) || empty.enabled(&warn) { return 175; }
+    let lossy = EnvFilter::new(b"");
+    if !lossy.enabled(&error) || lossy.enabled(&warn) { return 176; }
     let prefix = match EnvFilter::from_prefix(b"debug,db=off!", 12) { Ok(f) => f, _ => return 176 };
     if prefix.enabled(&error) { return 177; }
     let layered = Dispatch::new(Registry::<1>::new().with(LevelFilter::ERROR));

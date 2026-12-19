@@ -93,8 +93,8 @@ impl<S: Subscriber> Subscriber for Targets<S> {
     }
 }
 
-pub(crate) mod env;
-pub use env::{EnvFilter, ParseError, ParseErrorKind};
+pub mod env;
+pub use env::{Builder, Directive, EnvFilter, ParseError, ParseErrorKind, FromEnvError};
 
 fn precedes(a: &Text, b: &Text) -> bool {
     if a.len() != b.len() { return a.len() > b.len(); }

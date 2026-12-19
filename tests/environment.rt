@@ -1,0 +1,54 @@
+use rastro::{EnvFilter, Level, LevelFilter, Metadata};
+use rastro::filter::{Directive, FromEnvError, ParseError, ParseErrorKind};
+
+pub fn check() -> u8 {
+    let info = match Metadata::new(b"api", b"event", Level::INFO) { Ok(m) => m, _ => return 220 };
+    let debug = match Metadata::new(b"db", b"event", Level::DEBUG) { Ok(m) => m, _ => return 221 };
+    let b = EnvFilter::builder().with_default_directive(LevelFilter::INFO);
+    if !b.parse_lossy(b"db=bad").enabled(&info) { return 222; }
+    let strict = match b.parse(b"db=trace") { Ok(v) => v, Err(_) => return 223 };
+    if strict.enabled(&info) || !strict.enabled(&debug) { return 224; }
+    match strict.max_level_hint() {
+        core::Option::Some(level) => if !level.enabled(Level::TRACE) { return 225; },
+        _ => return 226,
+    }
+    let directive = match Directive::from_str(b"db=off") { Ok(d) => d, _ => return 241 };
+    let updated = match strict.add_directive(directive) { Ok(f) => f, _ => return 242 };
+    if updated.enabled(&debug) { return 243; }
+    let all = match updated.add_directive(Directive::from_level(LevelFilter::TRACE)) {
+        Ok(v) => v, _ => return 244,
+    };
+    if !all.enabled(&info) || all.enabled(&debug) { return 245; }
+    if let Ok(_) = Directive::from_str(b"db=debug,api=trace") { return 246; }
+    match b.with_env_var(b"NO=KEY").try_from_env() {
+        Err(FromEnvError::InvalidName) => {}, _ => return 227,
+    }
+    match b.with_env_var(b"RASTRO_TEST_ABSENT_E70CB8").from_env() {
+        Ok(f) => if !f.enabled(&info) || f.enabled(&debug) { return 228; },
+        _ => return 229,
+    }
+    match EnvFilter::try_from_env(b"RASTRO_TEST_ABSENT_E70CB8") {
+        Err(FromEnvError::Missing) => {}, _ => return 230,
+    }
+    // The optional process fixture supplies all three variables together.
+    let configured = match EnvFilter::try_from_env(b"RASTRO_TEST_VALID_E70CB8") {
+        Err(FromEnvError::Missing) => return 0,
+        Ok(v) => v, _ => return 231,
+    };
+    if configured.enabled(&info) || !configured.enabled(&debug) { return 232; }
+    let bad = b"RASTRO_TEST_INVALID_E70CB8";
+    match EnvFilter::try_from_env(bad) {
+        Err(FromEnvError::Parse(ParseError { kind: ParseErrorKind::Level, offset: 8 })) => {},
+        _ => return 233,
+    }
+    let warn = match Metadata::new(b"api", b"event", Level::WARN) { Ok(m) => m, _ => return 234 };
+    let lossy = EnvFilter::from_env(bad);
+    if !lossy.enabled(&warn) || lossy.enabled(&info) { return 235; }
+    let error = match Metadata::new(b"api", b"event", Level::ERROR) { Ok(m) => m, _ => return 236 };
+    let strict = match EnvFilter::try_from_default_env() { Ok(f) => f, _ => return 237 };
+    if strict.enabled(&error) || !EnvFilter::from_default_env().enabled(&error) { return 238; }
+    match b.with_env_var(b"RUST_LOG").try_from_env() {
+        Ok(f) => if !f.enabled(&info) { return 239; }, _ => return 240,
+    }
+    0
+}

@@ -1,3 +1,4 @@
+mod environment;
 mod defaults;
 mod layers;
 mod output;
@@ -43,6 +44,8 @@ fn check(sink: &Memory<3>, id: u64) -> bool {
 }
 
 fn main() -> u8 {
+    let env_rc = environment::check();
+    if env_rc != 0 { return env_rc; }
     if let Ok(_) = rastro::Level::from_str(b"off") { return 201; }
     if let Ok(_) = rastro::Level::from_str(b"") { return 202; }
     let debug = match rastro::Level::from_str(b"DeBuG") { Ok(l) => l, Err(_) => return 203 };

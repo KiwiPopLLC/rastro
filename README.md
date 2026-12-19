@@ -142,13 +142,14 @@ fn main() -> u8 {
 }
 ```
 
-Pass the directive bytes explicitly. `EnvFilter::from_prefix` accepts a
+To avoid environment lookup, pass the directive bytes explicitly. `EnvFilter::from_prefix` accepts a
 checked input length. No global state or environment lookup is required.
 Use a global level and comma-separated target prefixes with optional
 levels. Names are case-sensitive. Levels accept off through trace or 0
 through 5. The longest matching target wins. A repeated target replaces
-its earlier rule. A target alone enables trace. An empty input defaults to
-error, and a target-only list disables unmatched events.
+its earlier rule. A target alone enables trace. A target-only list disables unmatched events.
+Strict parsing of an empty list disables all levels. Lossy constructors
+use ERROR when no valid directives remain.
 
 Use at most 16 target prefixes of up to 48 ASCII letters, digits, colons,
 dots, underscores or hyphens. Span and field selectors and regular
@@ -205,7 +206,7 @@ filtering, invalid lengths and full writers.
 
 Use `Level::from_str(b"debug")` or `LevelFilter::from_str(b"3")` to parse
 case-insensitive names and numeric levels. Filters accept `off` and zero.
-An empty filter defaults to error. `Level::as_str()` returns the uppercase
+An empty level string defaults to error. `Level::as_str()` returns the uppercase
 name. `LevelFilter::into_level()` returns `None` for a disabled filter.
 
 ## Build and test
@@ -258,3 +259,33 @@ lexical order, and omits the default.
 Rastro keeps these span objects opt-in for compatibility. It retains
 `kind`, event `name` and the numeric trace and span IDs. JSON field order
 follows insertion order and the formatter does not add timestamps.
+
+### Environment filters
+
+`EnvFilter::from_default_env()` reads `RUST_LOG` and skips malformed
+directives. `try_from_default_env()` reports a missing variable or the
+first parse error. Use `from_env(b"APP_LOG")` or `try_from_env(b"APP_LOG")`
+to select a different variable. Variable names occupy 1–128 bytes,
+excluding NUL and equals. A selected value over 4096 bytes returns
+`FromEnvError::TooLong` in strict mode. Lossy mode uses the fallback.
+
+```rattle
+let builder = EnvFilter::builder().with_env_var(b"APP_LOG")
+    .with_default_directive(LevelFilter::INFO);
+let filter = builder.from_env_lossy();
+```
+
+A builder starts with no enabled levels. Its default level applies
+only when there are no usable directives. `parse` and `parse_lossy`
+accept byte arrays. `from_env` allows a missing variable and rejects
+invalid directives. `try_from_env` also rejects a missing variable.
+`Directive::from_str` parses one rule. `add_directive` returns a Result
+because inserting a new target can exceed capacity. `max_level_hint`
+returns the highest enabled level in the static rules.
+
+Run the optional process fixture after building the test executable.
+
+```bash
+RUST_LOG='' RASTRO_TEST_VALID_E70CB8='warn,db=debug' \
+  RASTRO_TEST_INVALID_E70CB8='warn,db=bad' ./test-app
+```
