@@ -24,7 +24,7 @@ impl<F: Future> Instrument for F {
     }
 }
 
-impl<'a, F: Future + Drop, S: Subscriber> Future for Instrumented<'a, F, S>
+impl<'a, F: Future + Drop, S: Subscriber + Drop> Future for Instrumented<'a, F, S>
 where F::Output: Drop,
 {
     type Output = Result<F::Output, Error>;

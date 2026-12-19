@@ -4,6 +4,7 @@ use core::{mem, UnsafeCell};
 use crate::{Dispatch, Metadata, Fields, Span};
 use crate::subscriber::{Subscriber, Error, Parent};
 
+#[derive(Drop)]
 enum Action {
     Enabled(Metadata),
     Event(Metadata, Fields),
@@ -170,7 +171,7 @@ impl<F: Future> WithSubscriber for F {
     }
 }
 
-impl<'a, F: Future + Drop, S: Subscriber> Future for WithDispatch<'a, F, S> {
+impl<'a, F: Future + Drop, S: Subscriber + Drop> Future for WithDispatch<'a, F, S> {
     type Output = F::Output;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // Poll only the disjoint pinned field before restoring the scope.
