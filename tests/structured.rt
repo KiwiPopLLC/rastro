@@ -171,6 +171,24 @@ pub fn run() -> u8 {
 async fn pending() { rokio::task::yield_now().await; }
 
 fn targets(span: Span) -> u8 {
+    let raw = rastro::filter::Targets::new(Registry::<1>::new());
+    if let core::Option::Some(_) = raw.default_level() { return 210; }
+    let mut rules = match raw.with_default(LevelFilter::ERROR).with_target(b"api::db", LevelFilter::OFF) {
+        Ok(f) => f, _ => return 211,
+    };
+    if let Err(_) = rules.set_target(b"api", LevelFilter::INFO) { return 212; }
+    if let Err(_) = rules.set_target(b"web", LevelFilter::WARN) { return 220; }
+    let mut it = rules.iter();
+    match it.next() { core::Option::Some(p) => if !p.0.is(b"api::db") { return 221; }, _ => return 222 }
+    match it.next() { core::Option::Some(p) => if !p.0.is(b"web") { return 223; }, _ => return 224 }
+    match it.next() { core::Option::Some(p) => if !p.0.is(b"api") { return 225; }, _ => return 226 }
+    if let core::Option::Some(_) = it.next() { return 227; }
+    if rules.would_enable(b"api::db::pool", &Level::ERROR) { return 213; }
+    if !rules.would_enable(b"api::web", &Level::INFO) || rules.would_enable(b"API", &Level::INFO) { return 214; }
+    if !rules.would_enable(b"apix", &Level::INFO) { return 215; }
+    let meta = match Metadata::new(b"api::web", b"request", Level::INFO) { Ok(v) => v, _ => return 216 };
+    if !rules.enabled(&meta) { return 217; }
+    match rules.default_level() { core::Option::Some(f) => if f.enabled(Level::WARN) { return 218; }, _ => return 219 }
     let mut log = rastro::filter::Targets::new(Registry::<5>::new())
         .with_default(LevelFilter::ERROR);
     if let Err(_) = log.set_target(b"http", LevelFilter::TRACE) { return 72; }

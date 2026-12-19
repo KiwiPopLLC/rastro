@@ -58,7 +58,8 @@ The span argument is a `Span` value. Registration and event emission return
   and eight nested entries. Filtered spans have no live ID.
 - `subscriber::Subscriber` receives structured `Notification` values.
   Implement `enabled` as a pure filter. Wrap a sink in `filter::Targets`
-  for up to eight exact target overrides with a default level of `OFF`.
+  for up to eight case-sensitive target prefixes. The longest matching
+  prefix wins. The implicit default is `OFF`.
   `Registry<N>` counts all notifications, including entries and exits.
   The original `Subscriber` and `Memory<N>` still accept numeric events.
 - Import `Instrument` and call `future.instrument(span, &mut dispatch)`.
@@ -232,3 +233,11 @@ Use `Instrumented::span` and `span_mut` to inspect or replace the span before po
 `dispatcher::has_been_set()` records whether a default dispatch has ever been installed. It stays true after a scoped default ends.
 
 `EnvFilter::new` skips invalid or excess directives and defaults to ERROR if none remain. It emits no diagnostics. Use `try_new` for strict parsing with a byte offset, including when exceeding the 16-target limit.
+
+`Targets::with_target` returns a result because the table and names are
+bounded. `set_target` updates in place. Prefix matching also applies to
+existing rules, so `api` matches both `api::db` and `apix`. Use
+`would_enable` to test the filter alone. The subscriber also checks the
+wrapped sink. `default_level` returns `None` until a default is set.
+`iter` lists explicit prefixes by descending length, then descending
+lexical order, and omits the default.
