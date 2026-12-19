@@ -95,6 +95,9 @@ pub struct Subscriber<W> {
     entered: [Parent; 8],
     depth: usize,
     spans: FmtSpan,
+    timing: bool,
+    clock: core::Option<fn() -> u64>,
+    timings: [time::Timings; 8],
     level: LevelFilter,
 }
 
@@ -102,6 +105,7 @@ impl<W: Writer> Subscriber<W> {
     pub fn new(writer: W) -> Subscriber<W> {
         Subscriber { standard: false, pretty: false, compact: false, ansi: false, writer, timer: None, json: false, target: true, show_level: true, thread_ids: false, thread_names: false, file: false, line_number: false,
             flatten: false, current: false, list: false, contexts: [Context::Empty; 8], entered: [Parent::Root; 8], depth: 0,
+            timing: true, clock: None, timings: [time::Timings::new(None); 8],
             spans: FmtSpan::NONE, level: LevelFilter::TRACE }
     }
 
@@ -119,6 +123,7 @@ impl<W: Writer> Subscriber<W> {
             Change::Map(f) => f(self.writer),
         };
         Subscriber {
+            timing: self.timing, clock: self.clock, timings: self.timings,
             standard: self.standard, pretty: self.pretty, compact: self.compact, ansi: self.ansi,
             writer, timer: self.timer, json: self.json, target: self.target, show_level: self.show_level,
             thread_ids: self.thread_ids, thread_names: self.thread_names,
@@ -134,7 +139,9 @@ impl<W: Writer> Subscriber<W> {
     }
 
     pub fn with_timer(mut self, timer: Timer) -> Self { self.timer = Some(timer); self }
-    pub fn without_time(mut self) -> Self { self.timer = None; self }
+    pub fn without_time(mut self) -> Self { self.timer = None; self.timing = false; self }
+    /// Supply monotonic nanoseconds for standard span close events.
+    pub fn with_span_clock(mut self, clock: fn() -> u64) -> Self { self.clock = Some(clock); self }
     pub fn json(mut self) -> Subscriber<W> {
         self.json = true;
         if self.standard { self.current = true; self.list = true; }
@@ -274,11 +281,15 @@ impl<W: Writer> Subscriber<W> {
     }
 
     fn write_line(&mut self, note: &Notification) -> Result<(), Error> {
+        self.render_line(note, false)
+    }
+
+    fn render_line(&mut self, note: &Notification, timed: bool) -> Result<(), Error> {
         let stamp = match &self.timer {
             Some(timer) => match timer.format_time() { Ok(t) => Some(t), Err(e) => return Err(e) },
             None => None,
         };
-        let mut line = Line { stamp, standard: self.standard, pretty: self.pretty, ansi: self.ansi && !self.json,
+        let mut line = Line { durations: false, stamp, standard: self.standard, pretty: self.pretty, ansi: self.ansi && !self.json,
             storage: Buffer::<8192>::new(), full: false, json: self.json, first: true,
         };
         match note {
@@ -304,7 +315,7 @@ impl<W: Writer> Subscriber<W> {
             Notification::Close(span) => { line.begin(b"close"); line.span(span); },
             Notification::Event(event) => {
                 if self.standard {
-                    self.standard_event(&mut line, event);
+                    self.standard_event(&mut line, event, timed);
                 } else {
                     line.begin(b"event");
                     line.metadata(&event.metadata, self.target, self.show_level, self.file, self.line_number);
@@ -343,7 +354,7 @@ impl<W: Writer> Subscriber<W> {
 // Six fields with 48-byte names and values plus metadata fit even when
 // every input byte is escaped to six ASCII bytes.
 #[derive(Drop)]
-struct Line { standard: bool, pretty: bool, ansi: bool, stamp: core::Option<Text>, storage: Buffer<8192>, full: bool, json: bool, first: bool }
+struct Line { durations: bool, standard: bool, pretty: bool, ansi: bool, stamp: core::Option<Text>, storage: Buffer<8192>, full: bool, json: bool, first: bool }
 
 // Return the width of one well-formed non-ASCII scalar, or zero at an
 // invalid byte. Reject overlong sequences, surrogates and values above U+10FFFF.

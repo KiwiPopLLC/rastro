@@ -23,14 +23,10 @@ impl Writer for Stdout {
 }
 
 fn timestamp() -> Result<crate::Text, Error> {
-    // Linux x86-64 timespec is two signed 64-bit words. CLOCK_REALTIME
-    // fills both before we read them. Check conversion to Unix nanoseconds.
-    let mut ts = [0i64; 2];
-    let code = unsafe { os::clock_gettime(0, &raw mut ts[0] as *mut u8) };
-    if code < 0 || ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000 { return Err(Error::Rejected); }
-    let ns = ts[0] as u128 * 1000000000 + ts[1] as u128;
-    if ns > 18446744073709551615 { return Err(Error::Rejected); }
-    super::time::utc(ns as u64)
+    match super::time::system_clock(0) { // CLOCK_REALTIME
+        Some(ns) => super::time::utc(ns),
+        core::Option::None => Err(Error::Rejected),
+    }
 }
 
 pub fn fmt() -> Subscriber<Stdout> { Subscriber::builder() }
@@ -112,6 +108,9 @@ impl Line {
             self.style(b"\x1b[2m");
             if self.pretty { self.raw(b": "); } else { self.byte(b'='); }
             self.reset();
+        }
+        if self.durations && (field.name.is(b"time.busy") || field.name.is(b"time.idle")) {
+            if let Value::Text(t) = &field.value { self.plain(t); return; }
         }
         self.value(&field.value);
     }
@@ -207,7 +206,7 @@ impl<W: Writer> Subscriber<W> {
         self.thread_fields(line);
     }
 
-    pub(super) fn standard_event(&self, line: &mut Line, event: &Event) {
+    pub(super) fn standard_event(&self, line: &mut Line, event: &Event, timed: bool) {
         if self.json { self.standard_json(line, event); return; }
         let meta = &event.metadata;
         if self.pretty { line.raw(b"  "); }
@@ -289,7 +288,9 @@ impl<W: Writer> Subscriber<W> {
         }
         if space || self.pretty { line.byte(32); }
         line.first = true;
+        line.durations = timed;
         event.fields.visit(line);
+        line.durations = false;
         if self.pretty {
             let mut located = false;
             if self.file {
@@ -359,6 +360,7 @@ macro_rules! configure {
 
 impl<W: Writer> crate::layer::Layered<EnvFilter, Subscriber<W>> {
     configure!(without_time);
+    configure!(with_span_clock, clock: fn() -> u64);
     configure!(with_timer, timer: super::Timer);
     configure!(with_ansi, yes: bool);
     configure!(with_file, yes: bool);
@@ -418,6 +420,22 @@ impl<W: Writer> Subscriber<W> {
             }
             Notification::Close(_) => {},
         }
+        let mut rollback = core::Option::None;
+        if self.timing && self.spans.0 & super::FmtSpan::CLOSE.0 != 0 {
+            match note {
+                Notification::NewSpan(..) => {
+                    self.timings[update.0] = super::time::Timings::new(super::time::sample(&self.clock));
+                }
+                Notification::Enter(s) | Notification::Exit(s) => {
+                    let i = self.find(s.trace_id, s.span_id);
+                    if i < 8 {
+                        if entering { rollback = Some((i, self.timings[i])); }
+                        self.timings[i].change(entering, &self.clock);
+                    }
+                }
+                _ => {},
+            }
+        }
         if self.spans.includes(note) {
             let result = match note {
                 Notification::NewSpan(s, _, _) => self.lifecycle(*s, b"new"),
@@ -429,6 +447,7 @@ impl<W: Writer> Subscriber<W> {
             if let Err(e) = result {
                 if propagate {
                     if entering { self.depth -= 1; }
+                    if let Some((i, old)) = rollback { self.timings[i] = old; }
                     if let Notification::NewSpan(_, _, _) = note { self.contexts[update.0] = Context::Empty; }
                     return Err(e);
                 }
@@ -449,8 +468,18 @@ impl<W: Writer> Subscriber<W> {
         let mut fields = crate::Fields::new();
         let message = match Text::new(name) { Ok(t) => t, Err(e) => return Err(e) };
         if let Err(e) = fields.record(b"message", Value::Text(message)) { return Err(e); }
+        let mut timed = false;
+        if self.timing && message.is(b"close") {
+            if let Some((busy, idle)) = self.timings[index].finish(&self.clock) {
+                let a = match super::time::duration(busy) { Ok(v) => v, Err(e) => return Err(e) };
+                let b = match super::time::duration(idle) { Ok(v) => v, Err(e) => return Err(e) };
+                if let Err(e) = fields.record(b"time.busy", Value::Text(a)) { return Err(e); }
+                if let Err(e) = fields.record(b"time.idle", Value::Text(b)) { return Err(e); }
+                timed = true;
+            }
+        }
         let mut event = Event::new_child_of(Parent::Span(span), meta, fields);
         event.current = if self.depth == 0 { Parent::Root } else { self.entered[self.depth - 1] };
-        self.write_line(&Notification::Event(event))
+        self.render_line(&Notification::Event(event), timed)
     }
 }

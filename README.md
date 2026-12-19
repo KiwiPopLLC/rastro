@@ -592,8 +592,21 @@ No Rust log bridge is installed.
 Standard output uses the `message` field as the human-readable message.
 The event metadata name remains available to filters. Full, compact,
 pretty and JSON formats include span context. `FmtSpan::FULL` emits
-new, enter, exit and close messages. This implementation omits busy and
-idle duration measurements and automatic caller locations. Pretty styling, control-character escaping and explicit
+new, enter, exit and close messages. `FmtSpan::CLOSE` and `FULL` include
+`time.busy` and `time.idle` on close. Busy time counts intervals with at
+least one active entry, so nested entries of the same span count once.
+Idle time includes the intervals before the first entry and after the last
+exit. A span that was never entered reports zero busy time.
+
+The standard formatter measures elapsed time with Linux CLOCK_MONOTONIC.
+Use `with_span_clock(fn() -> u64)` for a custom monotonic nanosecond
+source. This is separate from the timestamp supplied by `with_timer`.
+`without_time()` disables both timestamps and span timing. Setting a
+timestamp later leaves span timing disabled. If the elapsed clock fails
+or goes backwards, the close event omits both duration fields.
+
+Caller locations must be supplied explicitly. Pretty styling,
+control-character escaping and explicit
 location placement can differ from Rust. A formatted line is limited
 to 8192 bytes. The existing `fmt::Subscriber::new(writer)` keeps the
 original structured format and its original defaults.

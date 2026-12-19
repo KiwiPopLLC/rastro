@@ -107,6 +107,7 @@ fn location() -> u8 {
 }
 
 pub fn run() -> u8 {
+    let timing = span_timing(); if timing != 0 { return timing; }
     let f = floats(); if f != 0 { return f; }
     let empty = declared(); if empty != 0 { return empty; }
     let loc = location();
@@ -318,5 +319,78 @@ fn floats() -> u8 {
     if let Err(_) = rastro::info!(plain, b"api", b"sensor", fields) { return 10; }
     if !equal(plain.subscriber().writer(),
         b"event level=INFO target=\"api\" name=\"sensor\" \"a\"=0.10000000149011612 \"b\"=-0.0 \"c\"=NaN \"d\"=inf \"e\"=1e-5 \"f\"=5e-324\n") { return 11; }
+    0
+}
+
+#[thread_local]
+static NOW: core::ThreadLocal<u64>;
+
+fn set_time(n: u64) {
+    // Only the current test thread accesses its own clock.
+    unsafe { *NOW.get_or_init(0) = n; }
+}
+
+fn monotonic() -> u64 {
+    unsafe { *NOW.get_or_init(0) }
+}
+
+#[derive(Drop)]
+struct RejectFirst { rejected: bool, out: Buffer<256> }
+impl Writer for RejectFirst {
+    fn write<const N: usize>(&mut self, buf: &[u8; N], len: usize) -> Result<(), Error> {
+        if !self.rejected { self.rejected = true; return Err(Error::Rejected); }
+        self.out.write(buf, len)
+    }
+}
+
+fn span_timing() -> u8 {
+    let span = Span::request(9);
+    let sub = rastro::fmt().with_ansi(false).with_timer(Timer::Custom(fixed))
+        .with_span_clock(monotonic).with_span_events(FmtSpan::CLOSE);
+    let mut d = Dispatch::new(sub.with_writer(Buffer::<512>::new()));
+    set_time(0);
+    if let Err(_) = rastro::info_span!(d, span, b"api", b"req", Fields::new()) { return 220; }
+    set_time(5);
+    if let Err(_) = d.enter(span) { return 221; }
+    set_time(10);
+    if let Err(_) = d.enter(span) { return 222; }
+    set_time(20);
+    if let Err(_) = d.exit(span) { return 223; }
+    set_time(1005);
+    if let Err(_) = d.exit(span) { return 224; }
+    set_time(1010);
+    if let Err(_) = d.enter(span) { return 225; }
+    set_time(1244);
+    if let Err(_) = d.exit(span) { return 226; }
+    set_time(1246);
+    if let Err(_) = d.try_close(span) { return 227; }
+    if !equal(d.subscriber().writer(),
+        b"test-01  INFO req: api: close time.busy=1.23\xc2\xb5s time.idle=12.0ns\n") { return 228; }
+
+    // Reusing the same slot must discard the old counts. A backwards
+    // sample drops only the timing fields, leaving the close event.
+    let sub = d.into_inner().json().with_current_span(false).with_span_list(false);
+    let mut j = Dispatch::new(sub.with_writer(Buffer::<512>::new()));
+    if let Err(_) = rastro::info_span!(j, span, b"api", b"req", Fields::new()) { return 229; }
+    set_time(1247);
+    if let Err(_) = j.try_close(span) { return 230; }
+    if let Err(_) = rastro::info_span!(j, span, b"api", b"req", Fields::new()) { return 231; }
+    set_time(1);
+    if let Err(_) = j.try_close(span) { return 232; }
+    if !equal(j.subscriber().writer(),
+        b"{\"timestamp\":\"test-01\",\"level\":\"INFO\",\"fields\":{\"message\":\"close\",\"time.busy\":\"0.00ns\",\"time.idle\":\"1.00ns\"},\"target\":\"api\"}\n{\"timestamp\":\"test-01\",\"level\":\"INFO\",\"fields\":{\"message\":\"close\"},\"target\":\"api\"}\n") { return 233; }
+
+    // A rejected enter leaves the entire interval idle.
+    let writer = RejectFirst { rejected: false, out: Buffer::new() };
+    let mut retry = Dispatch::new(rastro::fmt().with_timer(Timer::Custom(fixed))
+        .with_span_clock(monotonic).with_ansi(false).with_writer(writer)
+        .with_span_events(FmtSpan::ENTER.or(FmtSpan::CLOSE)));
+    if let Err(_) = rastro::info_span!(retry, span, b"api", b"req", Fields::new()) { return 234; }
+    set_time(8);
+    match retry.enter(span) { Err(Error::Rejected) => {}, _ => return 235 }
+    set_time(101);
+    if let Err(_) = retry.try_close(span) { return 236; }
+    if !equal(&retry.subscriber().writer().out,
+        b"test-01  INFO req: api: close time.busy=0.00ns time.idle=100ns\n") { return 237; }
     0
 }

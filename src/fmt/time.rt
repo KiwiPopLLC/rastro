@@ -1,5 +1,6 @@
 //! Reusable clocks for application-supplied timers and the stdout formatter.
 use crate::{Text, subscriber::Error};
+use core::Option::{None, Some};
 
 #[derive(Drop)]
 pub enum Timer {
@@ -94,4 +95,97 @@ pub(super) fn utc(nanos: u64) -> Result<Text, Error> {
     digits(&mut buf, nanos % 1000000000 / 1000, 26, 20);
     buf[26] = b'Z';
     Text::from_prefix(&buf, 27)
+}
+
+/// The callback, when supplied, returns monotonic nanoseconds.
+pub(super) fn sample(clock: &core::Option<fn() -> u64>) -> core::Option<u64> {
+    if let Some(read) = clock { return Some((*read)()); }
+    system_clock(1) // CLOCK_MONOTONIC
+}
+
+pub(super) fn system_clock(id: u32) -> core::Option<u64> {
+    // Linux x86-64 writes a timespec into these two aligned words.
+    let mut ts = [0i64; 2];
+    let code = unsafe { os::clock_gettime(id, &raw mut ts[0] as *mut u8) };
+    if code < 0 || ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000 { return None; }
+    let ns = ts[0] as u128 * 1000000000 + ts[1] as u128;
+    if ns > 18446744073709551615 { None } else { Some(ns as u64) }
+}
+
+#[derive(Copy, Drop)]
+pub(super) struct Timings {
+    start: u64,
+    last: u64,
+    busy: u64,
+    depth: usize,
+    valid: bool,
+}
+
+impl Timings {
+    pub(super) fn new(now: core::Option<u64>) -> Self {
+        let (start, valid) = match now { Some(t) => (t, true), None => (0u64, false) };
+        Timings { start, last: start, busy: 0, depth: 0, valid }
+    }
+
+    pub(super) fn change(&mut self, entering: bool, clock: &core::Option<fn() -> u64>) {
+        if !self.valid { return; }
+        if entering {
+            self.depth += 1;
+            if self.depth > 1 { return; }
+        } else {
+            if self.depth == 0 { self.valid = false; return; }
+            self.depth -= 1;
+            if self.depth > 0 { return; }
+        }
+        let now = match sample(clock) { Some(t) => t, None => { self.valid = false; return; } };
+        if now < self.last { self.valid = false; return; }
+        if !entering { self.busy += now - self.last; }
+        self.last = now;
+    }
+
+    pub(super) fn finish(&self, clock: &core::Option<fn() -> u64>) -> core::Option<(u64, u64)> {
+        if !self.valid || self.depth != 0 { return None; }
+        let now = match sample(clock) { Some(t) => t, None => return None };
+        if now < self.last { return None; }
+        Some((self.busy, now - self.start - self.busy))
+    }
+}
+
+// Match tracing-subscriber's successive f64 divisions and round the
+// resulting binary value to the requested decimal precision, ties to even.
+pub(super) fn duration(ns: u64) -> Result<Text, Error> {
+    let mut t = ns as f64;
+    let mut unit = 0usize;
+    while t >= 1000.0 && unit < 4 { t = t / 1000.0; unit += 1; }
+    if unit == 4 { t = t * 1000.0; }
+    let places = if t < 10.0 { 2usize } else if t < 100.0 { 1 } else { 0 };
+    let mut value = 0u64;
+    if ns != 0 {
+        // 1 <= t < 2^35 so the binary denominator fits a u64.
+        let bits = t.to_bits();
+        let shift = 1075u64 - (bits >> 52);
+        let den = 1u64 << shift;
+        let scale = if places == 2 { 100u64 } else if places == 1 { 10 } else { 1 };
+        let num = ((bits & 4503599627370495) + 4503599627370496) * scale;
+        value = num / den;
+        let twice = (num % den) * 2;
+        if twice > den || (twice == den && value % 2 == 1) { value += 1; }
+    }
+    let mut buf = [0u8; 48];
+    let whole = if places == 2 { value / 100 } else if places == 1 { value / 10 } else { value };
+    let mut end = 1usize;
+    let mut n = whole;
+    while n >= 10 { n = n / 10; end += 1; }
+    digits(&mut buf, whole, end, 0);
+    if places > 0 {
+        buf[end] = b'.';
+        end += 1;
+        digits(&mut buf, value, end + places, end);
+        end += places;
+    }
+    if unit == 0 { buf[end] = b'n'; end += 1; }
+    if unit == 1 { buf[end] = 194; buf[end + 1] = 181; end += 2; }
+    if unit == 2 { buf[end] = b'm'; end += 1; }
+    buf[end] = b's';
+    Text::from_prefix(&buf, end + 1)
 }
