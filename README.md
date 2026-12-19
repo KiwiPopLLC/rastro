@@ -166,9 +166,23 @@ its earlier rule. A target alone enables trace. A target-only list disables unma
 Strict parsing of an empty list disables all levels. Lossy constructors
 use ERROR when no valid directives remain.
 
-Use at most 16 target prefixes of up to 48 ASCII letters, digits, colons,
-dots, underscores or hyphens. Span and field selectors and regular
-expressions are unsupported. Invalid input returns a typed error and byte
+Use up to 16 target or span directives. Target prefixes allow up to 48 ASCII
+letters, digits, colons, dots, underscores or hyphens. For example,
+`warn,api[request]=debug,[child]=trace` enables debug events from any
+target while a span named `request` with a target starting with `api`
+is entered. Inside a span named `child`, trace events are also enabled.
+The dispatch checks all active spans, including repeated entries, and
+restores the previous scope on exit even if the subscriber rejects it.
+A span name is an exact match of up to 48 printable ASCII bytes excluding
+brackets, braces, comma and equals. Field selectors and regular expressions
+remain unsupported.
+
+Use `Dispatch::span_enabled` to check registration and `Dispatch::enabled`
+for events in context. Calling `EnvFilter::enabled` directly checks only
+static directives. A reload applies to the metadata of live spans as well.
+See the [scope and async tests](tests/layers.rt).
+
+Invalid input returns a typed error and byte
 offset. `dispatch.subscriber_mut().layer_mut().reload(bytes)` replaces
 the entire filter on success and preserves it on failure.
 
@@ -248,7 +262,7 @@ Use `Instrumented::span` and `span_mut` to inspect or replace the span before po
 
 `dispatcher::has_been_set()` records whether a default dispatch has ever been installed. It stays true after a scoped default ends.
 
-`EnvFilter::new` skips invalid or excess directives and defaults to ERROR if none remain. It emits no diagnostics. Use `try_new` for strict parsing with a byte offset, including when exceeding the 16-target limit.
+`EnvFilter::new` skips invalid or excess directives and defaults to ERROR if none remain. It emits no diagnostics. Use `try_new` for strict parsing with a byte offset, including when exceeding the 16-directive limit.
 
 `Targets::with_target` returns a result because the table and names are
 bounded. `set_target` updates in place. Prefix matching also applies to

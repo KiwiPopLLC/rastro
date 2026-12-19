@@ -104,7 +104,15 @@ pub enum Notification {
     Close(Span),
 }
 
+#[derive(Copy, Drop)]
+pub enum Activity { Inactive, Active(Metadata) }
+
+pub type Scope = [Activity; 8];
+
 pub trait Subscriber {
+    fn enabled_in(&self, metadata: &Metadata, _span: bool, _scope: &Scope) -> bool {
+        self.enabled(metadata)
+    }
     fn enabled(&self, metadata: &Metadata) -> bool { true }
     fn record(&mut self, notification: Notification) -> Result<(), Error>;
 }
@@ -144,6 +152,8 @@ pub struct Dispatch<S> {
     subscriber: S,
     max_level: LevelFilter,
     live: [Parent; 8],
+    metadata: Scope,
+    scope: Scope,
     stack: [Parent; 8],
     depth: usize,
 }
@@ -156,6 +166,7 @@ impl<S: Subscriber> Dispatch<S> {
     pub fn new(subscriber: S) -> Dispatch<S> {
         Dispatch {
             subscriber, max_level: LevelFilter::TRACE,
+            metadata: [Activity::Inactive; 8], scope: [Activity::Inactive; 8],
             live: [Parent::Root; 8], stack: [Parent::Root; 8], depth: 0,
         }
     }
@@ -170,7 +181,11 @@ impl<S: Subscriber> Dispatch<S> {
     pub fn into_inner(self) -> S { self.subscriber }
 
     pub fn enabled(&self, metadata: &Metadata) -> bool {
-        self.max_level.enabled(metadata.level) && self.subscriber.enabled(metadata)
+        self.max_level.enabled(metadata.level) && self.subscriber.enabled_in(metadata, false, &self.scope)
+    }
+
+    pub fn span_enabled(&self, metadata: &Metadata) -> bool {
+        self.max_level.enabled(metadata.level) && self.subscriber.enabled_in(metadata, true, &self.scope)
     }
 
     pub fn current_span(&self) -> Parent {
@@ -189,7 +204,7 @@ impl<S: Subscriber> Dispatch<S> {
     }
 
     pub fn new_span(&mut self, span: Span, meta: Metadata, fields: Fields) -> Result<bool, Error> {
-        if !self.enabled(&meta) { return Ok(false); }
+        if !self.span_enabled(&meta) { return Ok(false); }
         if span.span_id == 0 || (span.span_id == 1) != (span.parent_id == 0) {
             return Err(Error::InvalidSpan);
         }
@@ -210,6 +225,7 @@ impl<S: Subscriber> Dispatch<S> {
         if vacant >= 8 { return Err(Error::Full); }
         if let Err(e) = self.subscriber.record(Notification::NewSpan(span, meta, fields)) { return Err(e); }
         self.live[vacant] = Parent::Span(span);
+        self.metadata[vacant] = Activity::Active(meta);
         Ok(true)
     }
 
@@ -226,9 +242,10 @@ impl<S: Subscriber> Dispatch<S> {
     }
 
     pub fn enter(&mut self, span: Span) -> Result<(), Error> {
-        if let Err(e) = self.find(span) { return Err(e); }
+        let slot = match self.find(span) { Ok(v) => v, Err(e) => return Err(e) };
         if self.depth >= 8 { return Err(Error::Full); }
         if let Err(e) = self.subscriber.record(Notification::Enter(span)) { return Err(e); }
+        self.scope[self.depth] = self.metadata[slot];
         self.stack[self.depth] = Parent::Span(span);
         self.depth += 1;
         Ok(())
@@ -241,6 +258,7 @@ impl<S: Subscriber> Dispatch<S> {
             Parent::Root => return Err(Error::Unbalanced),
         }
         self.depth -= 1;
+        self.scope[self.depth] = Activity::Inactive;
         self.subscriber.record(Notification::Exit(span))
     }
 
@@ -282,6 +300,7 @@ impl<S: Subscriber> Dispatch<S> {
         }
         if let Err(e) = self.subscriber.record(Notification::Close(span)) { return Err(e); }
         self.live[index] = Parent::Root;
+        self.metadata[index] = Activity::Inactive;
         Ok(())
     }
 }

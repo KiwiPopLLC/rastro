@@ -3,6 +3,9 @@ use crate::{Span, Fields};
 use crate::subscriber::{Event, Subscriber, Metadata, Error, Notification, LevelFilter};
 
 pub trait Layer {
+    fn enabled_in(&self, metadata: &Metadata, _span: bool, _scope: &crate::subscriber::Scope) -> bool {
+        self.enabled(metadata)
+    }
     fn enabled(&self, _metadata: &Metadata) -> bool { true }
     fn on_new_span(&mut self, _span: Span, _meta: &Metadata, _fields: &Fields) {}
     fn on_record(&mut self, _span: Span, _fields: &Fields) {}
@@ -40,6 +43,10 @@ impl<L, S> Layered<L, S> {
 impl<L: Layer, S: Subscriber> Subscriber for Layered<L, S> {
     fn enabled(&self, metadata: &Metadata) -> bool {
         self.layer.enabled(metadata) && self.inner.enabled(metadata)
+    }
+
+    fn enabled_in(&self, metadata: &Metadata, span: bool, scope: &crate::subscriber::Scope) -> bool {
+        self.layer.enabled_in(metadata, span, scope) && self.inner.enabled_in(metadata, span, scope)
     }
 
     fn record(&mut self, notification: Notification) -> Result<(), Error> {

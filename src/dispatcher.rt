@@ -7,6 +7,7 @@ use crate::subscriber::{Subscriber, Error, Parent};
 #[derive(Drop)]
 enum Action {
     Enabled(Metadata),
+    SpanEnabled(Metadata),
     Event(Metadata, Fields),
     Child(Parent, Metadata, Fields),
     New(Span, Metadata, Fields),
@@ -39,6 +40,7 @@ fn handle<S: Subscriber>(ptr: *mut u8, action: Action) -> Result<bool, Error> {
     // for the whole call, and acquire prevents a second mutable reference.
     let d = unsafe { &mut *(ptr as *mut Dispatch<S>) };
     let result = match action {
+        Action::SpanEnabled(m) => return Ok(d.span_enabled(&m)),
         Action::Enabled(m) => return Ok(d.enabled(&m)),
         Action::Child(p, m, f) => return d.event_child_of(p, m, f),
         Action::Event(m, f) => return d.event(m, f),
@@ -91,6 +93,10 @@ pub fn current_span() -> Parent {
             span
         }
     }
+}
+
+pub fn span_enabled(metadata: &Metadata) -> bool {
+    match send(Action::SpanEnabled(*metadata)) { Ok(true) => true, _ => false }
 }
 
 pub fn enabled(metadata: &Metadata) -> bool {

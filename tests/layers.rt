@@ -18,6 +18,8 @@ impl Layer for Observer {
 fn fields(calls: &mut usize) -> Fields { *calls += 1; Fields::new() }
 
 pub fn run() -> u8 {
+    let rc = dynamic();
+    if rc != 0 { return rc; }
     let filter = match EnvFilter::try_new(b"warn,api=info,api::db=off,api = DeBuG,io") {
         Ok(f) => f, _ => return 151,
     };
@@ -62,7 +64,7 @@ pub fn run() -> u8 {
     match EnvFilter::try_new(b"a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q") {
         Err(ParseError { offset: 32, kind: ParseErrorKind::TooMany }) => {}, _ => return 169,
     }
-    match EnvFilter::try_new(b"api[request]=warn") {
+    match EnvFilter::try_new(b"api[request=warn") {
         Err(ParseError { offset: 3, kind: ParseErrorKind::Target }) => {}, _ => return 170,
     }
     if let Ok(_) = EnvFilter::from_prefix(b"warn", 5) { return 171; }
@@ -80,5 +82,61 @@ pub fn run() -> u8 {
     if prefix.enabled(&error) { return 177; }
     let layered = Dispatch::new(Registry::<1>::new().with(LevelFilter::ERROR));
     if !layered.enabled(&error) || layered.enabled(&warn) { return 178; }
+    0
+}
+
+async fn scoped_work() -> u8 {
+    match rastro::debug!(b"db", b"before", Fields::new()) { Ok(true) => {}, _ => return 219 }
+    rokio::task::yield_now().await;
+    match rastro::debug!(b"db", b"after", Fields::new()) { Ok(true) => 0, _ => 220 }
+}
+
+fn registration() -> bool {
+    match rastro::info_span!(Span::request(45), b"api::v1", b"request", Fields::new()) {
+        Ok(true) => true, _ => false,
+    }
+}
+
+fn dynamic() -> u8 {
+    use rastro::Instrument;
+    let f = match EnvFilter::try_new(b"warn,api[request]=debug,[child]=trace") {
+        Ok(v) => v, _ => return 221,
+    };
+    match f.max_level_hint() {
+        core::Option::Some(v) => if !v.enabled(Level::TRACE) { return 222; }, _ => return 223,
+    }
+    let mut d = Dispatch::new(Registry::<24>::new().with(f));
+    let root = Span::request(45);
+    let child = match root.child(3) { Ok(v) => v, _ => return 224 };
+    let mut n = 0usize;
+    match rastro::info_span!(d, root, b"db", b"request", fields(&mut n)) {
+        Ok(false) => {}, _ => return 225,
+    }
+    match rastro::info!(d, b"api::v1", b"request", fields(&mut n)) {
+        Ok(false) => if n != 0 { return 226; }, _ => return 227,
+    }
+    if !rastro::dispatcher::with_default(&mut d, registration) { return 228; }
+    if let Err(_) = d.enter(root) { return 229; }
+    match rastro::debug!(d, b"db", b"query", Fields::new()) { Ok(true) => {}, _ => return 230 }
+    match rastro::trace!(d, b"db", b"query", Fields::new()) { Ok(false) => {}, _ => return 231 }
+    match rastro::info_span!(d, child, b"db", b"child", Fields::new()) { Ok(true) => {}, _ => return 232 }
+    if let Err(_) = d.enter(child) { return 233; }
+    match rastro::trace!(d, b"db", b"query", Fields::new()) { Ok(true) => {}, _ => return 234 }
+    if let Err(_) = d.exit(child) { return 235; }
+    match rastro::trace!(d, b"db", b"query", Fields::new()) { Ok(false) => {}, _ => return 236 }
+    if let Err(_) = d.exit(root) { return 237; }
+    match rastro::debug!(d, b"db", b"query", Fields::new()) { Ok(false) => {}, _ => return 238 }
+    if let Ok(_) = d.subscriber_mut().layer_mut().reload(b"api[]=trace") { return 239; }
+    match rokio::block_on(scoped_work().instrument(root, &mut d)) {
+        Ok(Ok(0)) => {}, Ok(Ok(code)) => return code, _ => return 240,
+    }
+    match rastro::debug!(d, b"db", b"after", Fields::new()) { Ok(false) => {}, _ => return 241 }
+    if let Err(_) = d.subscriber_mut().layer_mut().reload(b"off,[request]=info") { return 242; }
+    if let Err(_) = d.enter(root) { return 243; }
+    match rastro::debug!(d, b"db", b"query", Fields::new()) { Ok(false) => {}, _ => return 244 }
+    match rastro::info!(d, b"db", b"query", Fields::new()) { Ok(true) => {}, _ => return 245 }
+    if let Err(_) = d.exit(root) { return 246; }
+    if let Err(_) = d.try_close(child) { return 247; }
+    if let Err(_) = d.try_close(root) { return 248; }
     0
 }

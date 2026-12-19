@@ -124,7 +124,7 @@ macro_rules! span {
     ($span:expr, $level:expr, $target:expr, $name:expr, $fields:expr) => {{
         match $crate::Metadata::new($target, $name, $level) {
             Err(e) => Err(e),
-            Ok(meta) => if $crate::dispatcher::enabled(&meta) {
+            Ok(meta) => if $crate::dispatcher::span_enabled(&meta) {
                 $crate::dispatcher::new_span($span, meta, $fields)
             } else { Ok(false) },
         }
@@ -133,7 +133,7 @@ macro_rules! span {
         let recorder = &mut $dispatch;
         match $crate::Metadata::new($target, $name, $level) {
             Err(e) => Err(e),
-            Ok(meta) => if recorder.enabled(&meta) {
+            Ok(meta) => if recorder.span_enabled(&meta) {
                 recorder.new_span($span, meta, $fields)
             } else { Ok(false) },
         }

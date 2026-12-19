@@ -88,6 +88,11 @@ impl<S: Subscriber> Subscriber for Targets<S> {
         self.allows(metadata.target.bytes(), metadata.target.len(), metadata.level) && self.inner.enabled(metadata)
     }
 
+    fn enabled_in(&self, metadata: &Metadata, span: bool, scope: &crate::subscriber::Scope) -> bool {
+        self.allows(metadata.target.bytes(), metadata.target.len(), metadata.level)
+            && self.inner.enabled_in(metadata, span, scope)
+    }
+
     fn record(&mut self, notification: Notification) -> Result<(), Error> {
         self.inner.record(notification)
     }
