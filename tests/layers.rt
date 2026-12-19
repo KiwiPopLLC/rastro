@@ -18,6 +18,8 @@ impl Layer for Observer {
 fn fields(calls: &mut usize) -> Fields { *calls += 1; Fields::new() }
 
 pub fn run() -> u8 {
+    let code = field_filters();
+    if code != 0 { return code; }
     let rc = dynamic();
     if rc != 0 { return rc; }
     let filter = match EnvFilter::try_new(b"warn,api=info,api::db=off,api = DeBuG,io") {
@@ -138,5 +140,39 @@ fn dynamic() -> u8 {
     if let Err(_) = d.exit(root) { return 246; }
     if let Err(_) = d.try_close(child) { return 247; }
     if let Err(_) = d.try_close(root) { return 248; }
+    0
+}
+
+fn field_filters() -> u8 {
+    if let Ok(_) = EnvFilter::try_new(b"[request{user=}]=debug") { return 101; }
+    if let Ok(_) = EnvFilter::try_new(b"[{}]=debug") { return 102; }
+    let f = match EnvFilter::try_new(b"warn,api[request{user=4}]=debug,[{user=5}]=trace") {
+        Ok(v) => v, _ => return 103,
+    };
+    let mut d = Dispatch::new(Registry::<24>::new().with(f));
+    let root = Span::request(51);
+    match rastro::info_span!(d, root, b"api::v1", b"request", Fields::new()) {
+        Ok(false) => {}, _ => return 104,
+    }
+    let mut first = Fields::new();
+    if let Err(_) = first.record(b"user", rastro::Value::U64(4)) { return 105; }
+    match rastro::info_span!(d, root, b"api::v1", b"request", first) {
+        Ok(true) => {}, _ => return 106,
+    }
+    if let Err(_) = d.enter(root) { return 107; }
+    match rastro::debug!(d, b"db", b"query", Fields::new()) { Ok(true) => {}, _ => return 108 }
+    let mut next = Fields::new();
+    if let Err(_) = next.record(b"user", rastro::Value::U64(5)) { return 109; }
+    if let Err(_) = d.record(root, next) { return 110; }
+    match rastro::trace!(d, b"db", b"query", Fields::new()) { Ok(false) => {}, _ => return 111 }
+    if let Err(_) = d.enter(root) { return 117; }
+    match rastro::trace!(d, b"db", b"nested", Fields::new()) { Ok(true) => {}, _ => return 118 }
+    if let Err(_) = d.exit(root) { return 119; }
+    match rastro::trace!(d, b"db", b"outer", Fields::new()) { Ok(false) => {}, _ => return 120 }
+    if let Err(_) = d.exit(root) { return 112; }
+    if let Err(_) = d.enter(root) { return 113; }
+    match rastro::trace!(d, b"db", b"query", Fields::new()) { Ok(true) => {}, _ => return 114 }
+    if let Err(_) = d.exit(root) { return 115; }
+    if let Err(_) = d.try_close(root) { return 116; }
     0
 }

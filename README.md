@@ -174,12 +174,19 @@ is entered. Inside a span named `child`, trace events are also enabled.
 The dispatch checks all active spans, including repeated entries, and
 restores the previous scope on exit even if the subscriber rejects it.
 A span name is an exact match of up to 48 printable ASCII bytes excluding
-brackets, braces, comma and equals. Field selectors and regular expressions
-remain unsupported.
+brackets, braces, comma and equals. A directive can require one field, as in
+`[request{user}]=info`, or one literal value, as in
+`api[request{user=4}]=debug` or `[{ready=true}]=trace`. The field must
+be present on registration. Values support exact text, booleans and
+canonical decimal U64 and Signed values. Regex and multiple fields in
+one selector are unsupported. A matching record stays matched for the
+span lifetime and takes effect on the next entry. Nested entries
+restore the previous filter on exit.
 
 Use `Dispatch::span_enabled` to check registration and `Dispatch::enabled`
 for events in context. Calling `EnvFilter::enabled` directly checks only
-static directives. A reload applies to the metadata of live spans as well.
+static directives. Reload applies name and target filters to live spans
+and clears field matches. Register new spans for field rules after reload.
 See the [scope and async tests](tests/layers.rt).
 
 Invalid input returns a typed error and byte

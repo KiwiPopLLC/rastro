@@ -123,6 +123,17 @@ impl Fields {
         Err(Error::Missing)
     }
 
+    pub(crate) fn lookup(&self, name: &Text) -> core::Option<&Value> {
+        let mut i = 0usize;
+        while i < self.len {
+            if let Slot::Set(f) = &self.slots[i] {
+                if f.name.equals(name) { return core::Option::Some(&f.value); }
+            }
+            i += 1;
+        }
+        core::Option::None
+    }
+
     pub fn visit<V: Visit>(&self, visitor: &mut V) {
         let mut i = 0usize;
         while i < self.len {
