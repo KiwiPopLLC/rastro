@@ -437,6 +437,13 @@ impl Visit for Line {
             Value::Bool(v) => if *v { self.raw(b"true"); } else { self.raw(b"false"); },
             Value::U64(v) => self.unsigned(*v),
             Value::Signed(v) => self.signed(*v),
+            Value::F64(v) => match crate::float::format(*v, self.json) {
+                Ok(t) => {
+                    let mut i = 0usize;
+                    while i < t.len() { self.byte(t.bytes()[i]); i += 1; }
+                }
+                Err(_) => self.full = true,
+            },
             Value::U128(v) => self.wide(*v, false),
             Value::I128(v) => if *v < 0 { self.wide((-(*v + 1)) as u128 + 1, true); }
                 else { self.wide(*v as u128, false); },

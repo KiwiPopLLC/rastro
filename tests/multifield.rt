@@ -4,6 +4,7 @@ use rastro::filter::{Directive, ParseErrorKind};
 use rastro::layer::SubscriberExt;
 
 pub fn run() -> u8 {
+    let f = floats(); if f != 0 { return f; }
     let input = b"api[request{user=4,ready=true,tag}]=debug";
     if let Ok(_) = EnvFilter::try_new(input) { return 1; }
     let directive = match Directive::from_str(input) { Ok(v) => v, _ => return 2 };
@@ -140,5 +141,34 @@ fn typed() -> u8 {
     if !compare(b"[work{flag=true,x=blue}]=debug", Value::Text(blue), true) { return 81; }
     if !compare(b"[work{flag=true,x=4,x=5}]=debug", Value::U64(4), false) { return 82; }
     if !compare(b"[work{flag=true,x=4,x=5}]=debug", Value::U64(5), true) { return 83; }
+    0
+}
+
+fn floats() -> u8 {
+    let nan = Value::F64(f64::from_bits(9221120237041090561));
+    let infinity = Value::F64(f64::from_bits(9218868437227405312));
+    let text = match rastro::Text::new(b"1.0") { Ok(t) => t, _ => return 84 };
+    let name = match rastro::Text::new(b"NaN") { Ok(t) => t, _ => return 85 };
+    let bad = match rastro::Text::new(b"1e") { Ok(t) => t, _ => return 86 };
+    if !compare(b"[work{flag=true,x=0.1}]=debug", Value::from_f32(0.1f32), false) { return 87; }
+    if !compare(b"[work{flag=true,x=0.1}]=debug", Value::F64(0.1f64), true) { return 88; }
+    if !compare(b"[work{flag=true,x=0.10000000149011612}]=debug", Value::from_f32(0.1f32), true) { return 89; }
+    if !compare(b"[work{flag=true,x=1}]=debug", Value::F64(1.0f64), false) { return 90; }
+    if !compare(b"[work{flag=true,x=1.0}]=debug", Value::U64(1), false) { return 91; }
+    if !compare(b"[work{flag=true,x=1.0}]=debug", Value::Text(text), false) { return 92; }
+    if !compare(b"[work{flag=true,x=NaN}]=debug", nan, true) { return 93; }
+    if !compare(b"[work{flag=true,x=nan}]=debug", nan, true) { return 94; }
+    if !compare(b"[work{flag=true,x=NaN}]=debug", Value::Text(name), false) { return 95; }
+    if !compare(b"[work{flag=true,x=Inf}]=debug", infinity, false) { return 96; }
+    if !compare(b"[work{flag=true,x=-0.0}]=debug", Value::F64(0.0f64), true) { return 97; }
+    if !compare(b"[work{flag=true,x=1e-20}]=debug", Value::F64(0.0f64), true) { return 98; }
+    if !compare(b"[work{flag=true,x=0.0}]=debug", Value::F64(f64::from_bits(971u64 << 52)), false) { return 99; }
+    if !compare(b"[work{flag=true,x=0.0}]=debug", Value::F64(f64::from_bits(970u64 << 52)), true) { return 100; }
+    if !compare(b"[work{flag=true,x=+4.2e+3}]=debug", Value::F64(4200.0f64), true) { return 101; }
+    if !compare(b"[work{flag=true,x=18446744073709551616}]=debug", Value::F64(f64::from_bits(1087u64 << 52)), true) { return 102; }
+    if !compare(b"[work{flag=true,x=1.7976931348623157e308}]=debug", Value::F64(f64::from_bits(9218868437227405311)), true) { return 103; }
+    if !compare(b"[work{flag=true,x=.5}]=debug", Value::F64(0.5f64), true) { return 104; }
+    if !compare(b"[work{flag=true,x=1.}]=debug", Value::F64(1.0f64), true) { return 105; }
+    if !compare(b"[work{flag=true,x=1e}]=debug", Value::Text(bad), true) { return 106; }
     0
 }

@@ -83,6 +83,7 @@ impl<const N: usize> Subscriber for Memory<N> {
     }
 }
 
+mod float;
 pub mod field;
 pub mod subscriber;
 pub mod dispatcher;

@@ -107,6 +107,7 @@ fn location() -> u8 {
 }
 
 pub fn run() -> u8 {
+    let f = floats(); if f != 0 { return f; }
     let empty = declared(); if empty != 0 { return empty; }
     let loc = location();
     if loc != 0 { return loc; }
@@ -286,4 +287,36 @@ fn declared() -> u8 {
     let lines = b"{\"kind\":\"event\",\"name\":\"one\",\"trace_id\":3,\"span_id\":1,\"parent_id\":0,\"fields\":{\"ready\":false},\"span\":{\"name\":\"request\"}}\n{\"kind\":\"event\",\"name\":\"two\",\"trace_id\":3,\"span_id\":1,\"parent_id\":0,\"fields\":{\"ready\":true},\"span\":{\"code\":201,\"name\":\"request\"}}\n";
     if !equal(d.subscriber().writer(), lines) { return 168; }
     match d.try_close(root) { Ok(_) => 0, _ => 169 }
+}
+
+#[derive(Drop)]
+struct Floats { count: usize, other: bool, first: u64 }
+impl rastro::Visit for Floats {
+    fn record(&mut self, field: &rastro::Field) { self.other = true; }
+    fn record_f64(&mut self, field: &rastro::Field, value: f64) {
+        if self.count == 0 { self.first = value.to_bits(); }
+        self.count += 1;
+    }
+}
+
+fn floats() -> u8 {
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"a", Value::from_f32(0.1f32)) { return 1; }
+    if let Err(_) = fields.record(b"b", Value::F64(f64::from_bits(9223372036854775808))) { return 2; }
+    if let Err(_) = fields.record(b"c", Value::F64(f64::from_bits(9221120237041090560))) { return 3; }
+    if let Err(_) = fields.record(b"d", Value::F64(f64::from_bits(9218868437227405312))) { return 4; }
+    if let Err(_) = fields.record(b"e", Value::F64(0.00001f64)) { return 5; }
+    if let Err(_) = fields.record(b"f", Value::F64(f64::from_bits(1))) { return 6; }
+    let mut visit = Floats { count: 0, first: 0, other: false };
+    fields.visit(&mut visit);
+    if visit.count != 6 || visit.other || visit.first != 4591870180174331904 { return 7; }
+    let mut d = Dispatch::new(Subscriber::new(Buffer::<256>::new()).json());
+    if let Err(_) = rastro::info!(d, b"api", b"sensor", fields) { return 8; }
+    if !equal(d.subscriber().writer(),
+        b"{\"kind\":\"event\",\"level\":\"INFO\",\"target\":\"api\",\"name\":\"sensor\",\"fields\":{\"a\":0.10000000149011612,\"b\":-0.0,\"c\":null,\"d\":null,\"e\":0.00001,\"f\":5e-324}}\n") { return 9; }
+    let mut plain = Dispatch::new(Subscriber::new(Buffer::<256>::new()));
+    if let Err(_) = rastro::info!(plain, b"api", b"sensor", fields) { return 10; }
+    if !equal(plain.subscriber().writer(),
+        b"event level=INFO target=\"api\" name=\"sensor\" \"a\"=0.10000000149011612 \"b\"=-0.0 \"c\"=NaN \"d\"=inf \"e\"=1e-5 \"f\"=5e-324\n") { return 11; }
+    0
 }

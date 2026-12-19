@@ -50,17 +50,22 @@ pub use self::Value::Empty;
 pub enum Value {
     Empty,
     U64(u64), Signed(isize), Bool(bool), Text(Text),
-    U128(u128), I128(i128), Bytes(Text),
+    F64(f64), U128(u128), I128(i128), Bytes(Text),
 }
 
 #[derive(Copy, Drop)]
 pub struct Field { pub name: Text, pub value: Value }
+
+impl Value {
+    pub fn from_f32(value: f32) -> Self { Value::F64(value as f64) }
+}
 
 pub trait Visit {
     fn record(&mut self, field: &Field);
     fn record_bool(&mut self, field: &Field, value: bool) { self.record(field); }
     fn record_i64(&mut self, field: &Field, value: i64) { self.record(field); }
     fn record_u64(&mut self, field: &Field, value: u64) { self.record(field); }
+    fn record_f64(&mut self, field: &Field, value: f64) { self.record(field); }
     fn record_i128(&mut self, field: &Field, value: i128) { self.record(field); }
     fn record_u128(&mut self, field: &Field, value: u128) { self.record(field); }
     fn record_bytes(&mut self, field: &Field, value: &Text) { self.record(field); }
@@ -159,6 +164,7 @@ impl Fields {
                     Value::Signed(v) => visitor.record_i64(f, v as i64),
                     Value::U64(v) => visitor.record_u64(f, v),
                     Value::U128(v) => visitor.record_u128(f, v),
+                    Value::F64(v) => visitor.record_f64(f, v),
                     Value::I128(v) => visitor.record_i128(f, v),
                     Value::Bytes(v) => visitor.record_bytes(f, &v),
                     Value::Text(v) => visitor.record_str(f, &v),

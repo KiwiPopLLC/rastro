@@ -1,0 +1,251 @@
+//! Binary64 conversion for typed fields and filter literals. Adapted from
+//! Ravel's ratio algorithm to keep the logging crate self-contained.
+mod big;
+use self::big::Big;
+use crate::field::Text;
+use crate::subscriber::Error;
+
+const SIGN: u64 = 9223372036854775808;
+const INFINITY: u64 = 9218868437227405312;
+
+#[derive(Drop)]
+struct Digits { data: [u8; 20], len: usize, order: i32 }
+
+impl Digits {
+    fn round_up(&mut self) {
+        while self.len > 0 && self.data[self.len - 1] == b'9' { self.len -= 1; }
+        if self.len == 0 {
+            self.data[0] = b'1';
+            self.len = 1;
+            self.order += 1;
+        } else {
+            self.data[self.len - 1] += 1;
+        }
+    }
+
+    fn write(&self, negative: bool, json: bool) -> Result<Text, Error> {
+        let mut buf = [0u8; 32];
+        let mut i = 0usize;
+        if negative { buf[0] = b'-'; i += 1; }
+        let mut j = 0usize;
+        // Rust Debug switches below 1e-4, serde_json below 1e-5.
+        let lower = if json { -5i32 } else { -4i32 };
+        let scientific = self.order < lower || self.order >= 16;
+        if scientific {
+            buf[i] = self.data[0];
+            i += 1;
+            if self.len > 1 { buf[i] = b'.'; i += 1; }
+            j = 1;
+            while j < self.len { buf[i] = self.data[j]; j += 1; i += 1; }
+            buf[i] = b'e';
+            i += 1;
+            let mut exp = self.order;
+            if exp < 0 { buf[i] = b'-'; exp = -exp; i += 1; }
+            else if json { buf[i] = b'+'; i += 1; }
+            if exp >= 100 { buf[i] = b'0' + (exp / 100) as u8; i += 1; }
+            if exp >= 10 { buf[i] = b'0' + ((exp / 10) % 10) as u8; i += 1; }
+            buf[i] = b'0' + (exp % 10) as u8;
+            i += 1;
+        } else {
+            if self.order < 0 {
+                buf[i] = b'0';
+                i += 1;
+            } else {
+                while j <= self.order as usize {
+                    buf[i] = if j < self.len { self.data[j] } else { b'0' };
+                    j += 1;
+                    i += 1;
+                }
+            }
+            buf[i] = b'.';
+            i += 1;
+            let mut pos = self.order + 1;
+            while pos < 0 { buf[i] = b'0'; i += 1; pos += 1; }
+            if j >= self.len { buf[i] = b'0'; i += 1; }
+            while j < self.len { buf[i] = self.data[j]; j += 1; i += 1; }
+        }
+        Text::from_prefix(&buf, i)
+    }
+}
+
+pub(super) fn format(value: f64, json: bool) -> Result<Text, Error> {
+    let bits = value.to_bits();
+    let negative = bits & SIGN != 0;
+    let magnitude = bits & (SIGN - 1);
+    if magnitude >= INFINITY {
+        if json { return Text::new(b"null"); }
+        if magnitude > INFINITY { return Text::new(b"NaN"); }
+        if negative { return Text::new(b"-inf"); }
+        return Text::new(b"inf");
+    }
+    if magnitude == 0 {
+        if negative { return Text::new(b"-0.0"); }
+        return Text::new(b"0.0");
+    }
+    let unit = 1u64 << 52u32;
+    let field = (magnitude >> 52u32) as i32;
+    let mut m = magnitude & (unit - 1);
+    let narrow = field > 1 && m == 0;
+    let mut exp = 1 - 1023i32;
+    if field != 0 { m += unit; exp = field - 1023i32; }
+    let inclusive = m & 1 == 0;
+    // Scale by four to make both half-ULP margins integral.
+    exp -= 52i32 + 2;
+    let mut a = Big::new(4 * m);
+    let mut b = Big::new(1);
+    let mut low = Big::new(if narrow { 1 } else { 2 });
+    let mut high = Big::new(2);
+    if exp >= 0 {
+        a.shift(exp);
+        low.shift(exp);
+        high.shift(exp);
+    } else {
+        b.shift(-exp);
+    }
+    // Estimate the base-ten order from bit lengths, then correct exactly.
+    let mut order = (a.bits() - b.bits()) * 1233 / 4096;
+    if order >= 0 { b.pow10(order); } else {
+        a.pow10(-order);
+        low.pow10(-order);
+        high.pow10(-order);
+    }
+    while a.cmp(&b) < 0 {
+        a.mul_add(10, 0);
+        low.mul_add(10, 0);
+        high.mul_add(10, 0);
+        order -= 1;
+    }
+    loop {
+        let mut ten = b.copy();
+        ten.mul_add(10, 0);
+        if a.cmp(&ten) < 0 { break; }
+        b = ten;
+        order += 1;
+    }
+
+    let mut out = Digits { data: [0u8; 20], len: 0, order };
+    while out.len < 17 {
+        let mut digit = 0u8;
+        while a.cmp(&b) >= 0 { a.subtract(&b); digit += 1; }
+        out.data[out.len] = b'0' + digit;
+        out.len += 1;
+        let mut gap = b.copy();
+        gap.subtract(&a);
+        let left = a.cmp(&low);
+        let right = gap.cmp(&high);
+        let down = left < 0 || (inclusive && left == 0);
+        let up = right < 0 || (inclusive && right == 0);
+        if up || down {
+            // Debug rounds exact ties up, serde_json to even.
+            let cmp = a.cmp(&gap);
+            if up && (!down || cmp > 0 || (cmp == 0 && (!json || digit & 1 != 0))) { out.round_up(); }
+            return out.write(negative, json);
+        }
+        a.mul_add(10, 0);
+        low.mul_add(10, 0);
+        high.mul_add(10, 0);
+    }
+    Err(Error::TextTooLong)
+}
+
+fn rounded(mut a: Big, mut b: Big) -> u64 {
+    // Normalize a / b to [1, 2).
+    let mut exp = a.bits() - b.bits();
+    if exp >= 0 { b.shift(exp); } else { a.shift(-exp); }
+    if a.cmp(&b) < 0 { exp -= 1; a.mul_add(2, 0); }
+    if exp > 1023i32 { return INFINITY; }
+    let min = 1 - 1023i32;
+    let mut bits = 52i32 + 1;
+    if exp < min {
+        bits -= min - exp;
+        exp = min;
+    }
+    if bits < 0 { return 0; }
+    if bits == 0 {
+        // The exact midpoint rounds to even zero.
+        return if a.cmp(&b) > 0 { 1 } else { 0 };
+    }
+    let mut significand = 0u64;
+    while bits > 0 {
+        significand <<= 1;
+        if a.cmp(&b) >= 0 { a.subtract(&b); significand += 1; }
+        a.mul_add(2, 0);
+        bits -= 1;
+    }
+    let cmp = a.cmp(&b);
+    if cmp > 0 || (cmp == 0 && (significand & 1 != 0)) { significand += 1; }
+    // The implicit leading bit contributes one exponent unit. A carry from
+    // rounding therefore crosses powers of two and the normal boundary.
+    (((exp - min) as u64) << 52u32) + significand
+}
+
+use core::Option::{Some, None};
+
+fn word<const N: usize>(text: &Text, start: usize, lower: &[u8; N]) -> bool {
+    if text.len() != start + N { return false; }
+    let mut i = 0usize;
+    while i < N {
+        if (text.bytes()[start + i] | 32) != lower[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// Parse after bool, u64 and i64 have declined the field literal.
+pub(super) fn parse(text: &Text) -> core::Option<f64> {
+    let bytes = text.bytes();
+    let end = text.len();
+    let sign = if bytes[0] == b'-' { SIGN } else { 0u64 };
+    let mut i = if sign != 0 || bytes[0] == b'+' { 1usize } else { 0usize };
+    if word(text, i, b"nan") { return Some(f64::from_bits(9221120237041090560)); }
+    if word(text, i, b"inf") || word(text, i, b"infinity") {
+        return Some(f64::from_bits(sign | INFINITY));
+    }
+    let mut point = false;
+    let mut any = false;
+    let mut digits = 0i32;
+    let mut scale = 0i32;
+    let mut a = Big::new(0);
+    while i < end && bytes[i] != b'e' && bytes[i] != b'E' {
+        let ch = bytes[i];
+        i += 1;
+        if ch == b'.' && !point { point = true; continue; }
+        if ch < b'0' || ch > b'9' { return None; }
+        any = true;
+        if point { scale -= 1; }
+        if ch != b'0' || digits != 0 {
+            a.mul_add(10, (ch - b'0') as u32);
+            digits += 1;
+        }
+    }
+    if !any { return None; }
+    if i < end {
+        i += 1;
+        if i == end { return None; }
+        let negative = bytes[i] == b'-';
+        if negative || bytes[i] == b'+' { i += 1; }
+        if i == end { return None; }
+        let mut exp = 0i32;
+        while i < end {
+            if bytes[i] < b'0' || bytes[i] > b'9' { return None; }
+            if exp < 1000 { exp = exp * 10 + (bytes[i] - b'0') as i32; }
+            i += 1;
+        }
+        if negative { scale -= exp; } else { scale += exp; }
+    }
+    let order = digits + scale - 1;
+    if digits == 0 || order < -324 { return Some(f64::from_bits(sign)); }
+    if order > 308 { return Some(f64::from_bits(sign | INFINITY)); }
+    let mut b = Big::new(1);
+    if scale < 0 { b.pow10(-scale); } else { a.pow10(scale); }
+    Some(f64::from_bits(sign | rounded(a, b)))
+}
+
+pub(super) fn nan(value: f64) -> bool { (value.to_bits() & (SIGN - 1)) > INFINITY }
+
+pub(super) fn matches(expected: f64, actual: f64) -> bool {
+    if nan(expected) { return nan(actual); }
+    // tracing-subscriber uses a strict absolute f64::EPSILON threshold.
+    let delta = (actual - expected).to_bits() & (SIGN - 1);
+    delta < (971u64 << 52)
+}

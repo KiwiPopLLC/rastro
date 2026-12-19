@@ -207,8 +207,16 @@ Selectors accept up to six distinct fields. A seventh yields
 the last value test for that field wins. Booleans and decimal integers
 are typed. For example, `user=+004` matches unsigned or signed 4 and
 excludes the text `"4"`. Negative values including `-0` require a signed
-field. Text matching is exact. Regex, floating-point and 128-bit value
-filters remain unsupported. See the [multi-field tests](tests/multifield.rt).
+field. After testing integer syntax and range, Rastro tries a floating-point
+literal. Thus `x=1.0` matches a floating-point field while `x=1` matches
+an integer. Like tracing-subscriber, the absolute difference must be
+strictly less than 2⁻⁵². A NaN literal matches any NaN. Infinities never
+match because subtracting equal infinities produces NaN.
+
+Other literals, including malformed numbers, match text exactly. For
+example, `1e+` is literal text here and a pattern in Rust's default
+regex mode. Regex and 128-bit value filters remain unsupported.
+See the [multi-field tests](tests/multifield.rt).
 
 Use `Dispatch::span_enabled` to check registration and `Dispatch::enabled`
 for events in context. Calling `EnvFilter::enabled` directly checks only
@@ -290,7 +298,7 @@ rattle build --unproved --crate-name app --output ./test-app \
 A successful test exits with zero. This build skips proofs. Use trusted
 local fixtures only.
 
-Override `Visit::record_bool`, `record_i64`, `record_u64` or `record_str` to inspect typed fields in insertion order. Each defaults to `record`, so visitors can specialize just the values they need.
+Override `Visit::record_bool`, `record_i64`, `record_u64`, `record_f64` or `record_str` to inspect typed fields in insertion order. Each defaults to `record`, so visitors can specialize just the values they need.
 
 Use `Instrumented::span` and `span_mut` to inspect or replace the span before polling. `inner` and `inner_mut` borrow the unpinned future. `into_inner` removes the instrumentation and releases the dispatch borrow.
 
@@ -373,6 +381,14 @@ JSON follows tracing-subscriber. The optional `span` object uses an
 explicit span when provided and otherwise falls back to the current
 scope, even for an explicit root. The optional `spans` list always
 describes the entered scope. See [output tests](tests/output.rt).
+
+`Value::F64(value)` dispatches to `Visit::record_f64`. Use
+`Value::from_f32(value)` to widen a single-precision measurement before
+dispatch, as tracing does. For example, `0.1f32` logs as
+`0.10000000149011612`. Text output follows Rust Debug formatting.
+JSON uses numeric tokens for finite values, preserves negative zero,
+and writes `null` for NaN and both infinities. The conversion uses
+fixed-size integer buffers and does not require a JSON dependency.
 
 `Value::I128`, `Value::U128` and `Value::Bytes` dispatch to
 `Visit::record_i128`, `record_u128` and `record_bytes` respectively.
