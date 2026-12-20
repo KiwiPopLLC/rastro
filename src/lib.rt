@@ -1,5 +1,6 @@
 //! Structured tracing with explicit span ownership and optional scoped defaults.
 
+impl core::clone::Clone for Span { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Span {
     pub trace_id: u64,
@@ -7,6 +8,7 @@ pub struct Span {
     pub parent_id: u64,
 }
 
+impl core::clone::Clone for Event { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Event {
     pub span: Span,
@@ -38,9 +40,11 @@ impl Span {
     }
 }
 
+impl core::clone::Clone for Error { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum Error { InvalidId, Full, OutOfBounds }
 
+impl core::clone::Clone for Slot { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 enum Slot { Vacant, Occupied(Event) }
 

@@ -1,0 +1,5 @@
+core ../rattle/rattle/library/core/src/lib.rt
+os ../rokio/bootstrap/os/standard.rt core
+rokio ../rokio/src/lib.rt core os
+rastro src/lib.rt core
+app tests/main.rt core os rokio rastro

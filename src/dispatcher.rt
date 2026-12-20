@@ -1,6 +1,8 @@
-//! Defaults for a single-threaded program. A synchronous scope or an
-//! individual future poll can override the process-wide fallback.
-use core::{mem, UnsafeCell};
+//! Each thread has its own fallback. Synchronous scopes and individual
+//! future polls can override it without sharing mutable subscribers.
+use core::task::{Context, Poll};
+use core::{mem, operations};
+use core::cell::UnsafeCell;
 use crate::{Dispatch, Metadata, Fields, Span};
 use crate::subscriber::{Subscriber, Error, Parent};
 
@@ -16,16 +18,22 @@ enum Action {
     Close(Span),
 }
 
+impl core::clone::Clone for Slot { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 enum Slot {
     Empty,
     Bound(*mut u8, fn(*mut u8, Action) -> Result<bool, Error>, fn(*mut u8) -> Parent),
 }
 
-struct State { global: Slot, local: Slot, busy: bool }
-static STATE: UnsafeCell<State> = UnsafeCell::new(State {
-    global: Slot::Empty, local: Slot::Empty, busy: false,
-});
+// Rattle initializes thread-local storage to zero. Null denotes an unbound
+// slot. Keep enum values in initialized stack or mapped storage.
+#[derive(Drop)]
+struct State { global: *const Slot, local: *const Slot, busy: bool }
+#[thread_local]
+static STATE: UnsafeCell<State>;
+
+#[derive(Drop)]
+struct Installed<S> { slot: Slot, dispatch: Dispatch<S> }
 
 fn handle<S: Subscriber>(ptr: *mut u8, action: Action) -> Result<bool, Error> {
     // Only bind::<S> pairs this callback with a pointer. The owner is live
@@ -58,9 +66,11 @@ fn bind<S: Subscriber>(ptr: *mut Dispatch<S>) -> Slot {
 fn acquire() -> Slot {
     let state = unsafe { &mut *STATE.get() };
     if state.busy { return Slot::Empty; }
-    let slot = match state.local { Slot::Empty => state.global, scoped => scoped };
-    if let Slot::Bound(_, _, _) = slot { state.busy = true; }
-    slot
+    let ptr = if unsafe { operations::addr(state.local) } == 0 { state.global } else { state.local };
+    if unsafe { operations::addr(ptr) } == 0 { return Slot::Empty; }
+    // A scoped binding lives through the call. Installed slots are permanent.
+    state.busy = true;
+    unsafe { *ptr }
 }
 
 fn send(action: Action) -> Result<bool, Error> {
@@ -105,45 +115,52 @@ pub fn record_follows_from(span: Span, prior: Span) -> Result<bool, Error> {
 }
 pub fn try_close(span: Span) -> Result<bool, Error> { send(Action::Close(span)) }
 
+impl core::clone::Clone for SetGlobalDefaultError { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum SetGlobalDefaultError { AlreadySet, Storage }
 
-/// Install once. The process owns this dispatch until termination.
+/// Install once on this thread. The process owns this dispatch until termination.
 pub fn set_global_default<S: Subscriber + Drop + 'static>(
     dispatch: Dispatch<S>
 ) -> Result<(), SetGlobalDefaultError> {
-    if let Slot::Bound(_, _, _) = unsafe { (*STATE.get()).global } {
+    if unsafe { operations::addr((*STATE.get()).global) } != 0 {
         return Err(SetGlobalDefaultError::AlreadySet);
     }
-    let size = mem::size_of::<Dispatch<S>>();
-    if size > 18446744073709547520 || mem::align_of::<Dispatch<S>>() > 4096 {
+    let size = mem::size_of::<Installed<S>>();
+    if size > 18446744073709547520 || mem::align_of::<Installed<S>>() > 4096 {
         return Err(SetGlobalDefaultError::Storage);
     }
     let bytes = ((size + 4095) / 4096) * 4096;
     // No user callbacks between checking the slot and publishing it. Store
     // exactly once into fresh page-aligned memory, then retain that mapping.
-    let ptr = unsafe { mem::map_pages(bytes) } as *mut Dispatch<S>;
-    if mem::addr(ptr) == 0 { return Err(SetGlobalDefaultError::Storage); }
+    let ptr = unsafe { operations::map_pages(bytes) } as *mut Installed<S>;
+    if unsafe { operations::addr(ptr) } == 0 { return Err(SetGlobalDefaultError::Storage); }
     unsafe {
-        mem::store(ptr, dispatch);
-        (*STATE.get()).global = bind(ptr);
+        operations::store(ptr, Installed { slot: Slot::Empty, dispatch });
+        (*ptr).slot = bind(&raw mut (*ptr).dispatch);
+        (*STATE.get()).global = &raw const (*ptr).slot;
     }
     Ok(())
 }
 
+#[derive(Drop)]
+pub(crate) struct Binding { slot: Slot }
+pub(crate) fn empty() -> Binding { Binding { slot: Slot::Empty } }
+
 // Safety: callers keep the dispatch exclusively borrowed at the same
 // address until the guard drops. Only synchronous, strictly nested scopes
 // are permitted. Never return the guard or hold one across a suspension.
-pub(crate) struct Scope { previous: Slot }
+pub(crate) struct Scope<'a> { previous: *const Slot, binding: &'a Binding }
 
-pub(crate) unsafe fn scope<S: Subscriber>(dispatch: &mut Dispatch<S>) -> Scope {
+pub(crate) unsafe fn scope<'a, S: Subscriber>(dispatch: &'a mut Dispatch<S>, binding: &'a mut Binding) -> Scope<'a> {
     let state = unsafe { &mut *STATE.get() };
     let previous = state.local;
-    state.local = bind(&raw mut *dispatch);
-    Scope { previous }
+    binding.slot = bind(&raw mut *dispatch);
+    state.local = &raw const binding.slot;
+    Scope { previous, binding }
 }
 
-impl Drop for Scope {
+impl<'a> Drop for Scope<'a> {
     fn drop(&mut self) {
         unsafe { (*STATE.get()).local = self.previous; }
     }
@@ -151,7 +168,8 @@ impl Drop for Scope {
 
 pub fn with_default<S: Subscriber, R>(dispatch: &mut Dispatch<S>, f: fn() -> R) -> R {
     // The callback cannot access this borrow. Restore before returning.
-    let guard = unsafe { scope(dispatch) };
+    let mut binding = empty();
+    let guard = unsafe { scope(dispatch, &mut binding) };
     f()
 }
 
@@ -175,7 +193,8 @@ impl<'a, F: Future + Drop, S: Subscriber + Drop> Future for WithDispatch<'a, F, 
     type Output = F::Output;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // Poll only the disjoint pinned field before restoring the scope.
-        let guard = unsafe { scope(&mut *self.dispatch) };
+        let mut binding = empty();
+        let guard = unsafe { scope(&mut *self.dispatch, &mut binding) };
         self.inner.poll(cx)
     }
     fn finish(pin self) {}

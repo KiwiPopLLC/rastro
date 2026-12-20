@@ -1,6 +1,7 @@
 //! Owned values let a subscriber retain a record after the emitting task exits.
 use crate::subscriber::Error;
 
+impl core::clone::Clone for Text { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Text {
     bytes: [u8; 48],
@@ -44,9 +45,11 @@ impl Text {
     }
 }
 
+impl core::clone::Clone for Value { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum Value { U64(u64), Signed(isize), Bool(bool), Text(Text) }
 
+impl core::clone::Clone for Field { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Field { pub name: Text, pub value: Value }
 
@@ -54,9 +57,11 @@ pub trait Visit {
     fn record(&mut self, field: &Field);
 }
 
+impl core::clone::Clone for Slot { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 enum Slot { Empty, Set(Field) }
 
+impl core::clone::Clone for Fields { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Fields { slots: [Slot; 6], len: usize }
 
