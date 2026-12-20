@@ -15,4 +15,4 @@ The default [test manifest](crates) compiled and ran. The executable uses
 - Dispatcher raw pointers, subscriber behavior and formatted output remain outside these checks.
 
 The compiler binary and the behavior of the linked executable are outside the claim.
-See the [preview guide](https://github.com/KiwiPopLLC/raxum/tree/v0.1.0-preview.1/docs) for the suite matrix, reproducible install and examples.
+See the [preview guide](https://github.com/KiwiPopLLC/raxum/tree/main/docs) for the suite matrix, reproducible install and examples.
