@@ -3,6 +3,7 @@
 use crate::subscriber::{Error, LevelFilter, Metadata, Notification, Subscriber};
 use crate::Text;
 
+impl core::clone::Clone for Rule { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 enum Rule { Empty, Target(Text, LevelFilter) }
 

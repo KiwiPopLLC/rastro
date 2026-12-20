@@ -37,6 +37,14 @@ tasks across two yields each. It checks the root, child and restored root
 IDs, event payloads, out-of-range reads and full buffers. The expected
 stdout sequence is `ABABAB`, with exit status zero.
 
+## Standard core on main
+
+For applications combining these libraries, use [crates-standard](crates-standard)
+with the pinned Rattle checkout at `../rattle` and the build command below.
+Use Rokio at `d49c2c64` or later beside this checkout. Both builds
+exercise the same tracing behavior and check that a blocking worker
+can install a scoped subscriber without touching its caller's default.
+
 ## Structured subscribers
 
 Use `Dispatch::new(Registry::<16>::new()).with_max_level(LevelFilter::INFO)`
@@ -110,15 +118,17 @@ fn main() -> u8 {
   module to manage registered spans on the selected dispatch.
 - `subscriber::set_global_default` takes a static, owned subscriber.
   `dispatcher::set_global_default` accepts an owned dispatch. Both share
-  one fallback slot. A second installation returns `AlreadySet`. The first
+  one fallback slot per thread. A second installation returns `AlreadySet`. The first
   dispatch occupies a page-rounded mapping for the process lifetime.
   Allocation failure returns `Storage`.
 - With no default, or when a subscriber itself tries to log recursively,
   default operations return `Ok(false)`, the parent is root and the macros
   skip field evaluation. Errors from a selected subscriber propagate.
 
-These defaults require a single-threaded process. The minimal core
-has no thread-local storage. The [default tests](tests/defaults.rt)
+A worker starts without a default. Use `with_subscriber` for a future
+that needs its dispatch restored on each poll. Permanent defaults retain
+one mapping per installing thread even after it exits. Prefer scoped
+defaults for short-lived workers. The [default tests](tests/defaults.rt)
 cover nested callbacks, filter and sink failures, recursion, interleaved
 futures, cancellation and one-time global installation.
 

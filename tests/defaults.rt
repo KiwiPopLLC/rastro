@@ -94,9 +94,8 @@ fn interleave() -> u8 {
     let mut c = Dispatch::new(Registry::<2>::new());
     {
         let mut pending = work(6).with_subscriber(&mut c);
-        let mut wait = core::Wait::Runnable;
-        let mut cx = Context(&mut wait);
-        match pending.poll(&mut cx) { Poll::Pending => {}, _ => return 171 }
+        let mut wait = os::rt::Wait::Runnable;
+        match os::with_wait!(&mut wait, cx, pending.poll(&mut cx)) { os::rt::Poll::Pending => {}, _ => return 171 }
         if emit() { return 172; }
     }
     if c.subscriber().len() != 1 || emit() { return 173; }
@@ -119,6 +118,22 @@ fn interleave() -> u8 {
     0
 }
 
+fn worker(id: u64) -> u64 {
+    if emit() { return 1; }
+    if !subscriber::with_default(Registry::<1>::new(), emit) { return 2; }
+    if emit() { return 3; }
+    id
+}
+
+async fn isolated() -> bool {
+    // No references or driver state cross the thread boundary. The callback
+    // uses a subscriber owned by the worker for the duration of its scope.
+    let task = match unsafe { rokio::task::spawn_blocking(worker, 42) } {
+        Ok(t) => t, Err(_) => return false,
+    };
+    match task.await { Ok(42) => true, _ => false }
+}
+
 pub fn run() -> u8 {
     if emit() { return 179; }
     let mut d = Dispatch::new(Registry::<9>::new());
@@ -135,6 +150,9 @@ pub fn run() -> u8 {
     let code = interleave();
     if code != 0 { return code; }
     if let Err(_) = subscriber::set_global_default(Registry::<2>::new()) { return 185; }
+    match rokio::block_on(rokio::time::timeout(2000, isolated())) {
+        Ok(Ok(true)) => {}, _ => return 190,
+    }
     if !emit() { return 186; }
     if subscriber::with_default(Registry::<0>::new(), emit) { return 187; }
     match subscriber::set_global_default(Recursive {}) {

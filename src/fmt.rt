@@ -31,6 +31,7 @@ impl<const N: usize> Writer for Buffer<N> {
     }
 }
 
+impl core::clone::Clone for FmtSpan { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct FmtSpan(u8);
 

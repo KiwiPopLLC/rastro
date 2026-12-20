@@ -2,12 +2,14 @@
 //! are distinct so callers can enter a span again after a suspension.
 use crate::{Span, Fields, Text};
 
+impl core::clone::Clone for Error { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum Error {
     EmptyName, TextTooLong, Missing, Full, InvalidSpan, Duplicate,
     Unbalanced, Active, HasChildren, Rejected,
 }
 
+impl core::clone::Clone for Level { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Level(u8);
 
@@ -21,6 +23,7 @@ impl Level {
     pub fn equals(&self, other: Level) -> bool { self.0 == other.0 }
 }
 
+impl core::clone::Clone for LevelFilter { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct LevelFilter(u8);
 
@@ -35,6 +38,7 @@ impl LevelFilter {
     pub fn enabled(&self, level: Level) -> bool { level.0 <= self.0 }
 }
 
+impl core::clone::Clone for Metadata { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Metadata {
     pub target: Text,
@@ -53,12 +57,15 @@ impl Metadata {
     }
 }
 
+impl core::clone::Clone for Parent { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum Parent { Root, Span(Span) }
 
+impl core::clone::Clone for Event { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Event { pub parent: Parent, pub metadata: Metadata, pub fields: Fields }
 
+impl core::clone::Clone for Notification { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum Notification {
     NewSpan(Span, Metadata, Fields),
@@ -75,6 +82,7 @@ pub trait Subscriber {
     fn record(&mut self, notification: Notification) -> Result<(), Error>;
 }
 
+impl core::clone::Clone for Entry { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 enum Entry { Vacant, Occupied(Notification) }
 

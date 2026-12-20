@@ -177,9 +177,8 @@ fn targets(span: Span) -> u8 {
     }
     {
         let mut task = pending().instrument(span, &mut d);
-        let mut wait = core::Wait::Runnable;
-        let mut cx = Context(&mut wait);
-        match task.poll(&mut cx) { Poll::Pending => {}, _ => return 78 }
+        let mut wait = os::rt::Wait::Runnable;
+        match os::with_wait!(&mut wait, cx, task.poll(&mut cx)) { os::rt::Poll::Pending => {}, _ => return 78 }
         // Cancel by dropping the suspended future in place.
     }
     match d.current_span() { Parent::Root => {}, _ => return 79 }
