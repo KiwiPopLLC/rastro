@@ -1,5 +1,7 @@
 # Rastro
 
+> **Developer preview · v0.1.0-preview.1** · [Install the libraries](https://github.com/KiwiPopLLC/raxum/tree/v0.1.0-preview.1/docs) · [Verification](CHANGELOG.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md)
+
 Rastro records structured events in [Rattle](https://github.com/anthropics/rattle).
 A task carries an explicit span across suspension points. Emitting an event
 copies the current span into the event, so switching tasks cannot change
